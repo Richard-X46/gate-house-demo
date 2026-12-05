@@ -15,6 +15,7 @@ from .routes_orders import router as orders_router
 from .routes_orgs import router as orgs_router
 from .routes_refunds import router as refunds_router
 from .routes_teams import router as teams_router
+from .routes_transfers import router as transfers_router
 from .routes_waitlist import router as waitlist_router
 from .routes_webhooks import dispatcher as webhook_dispatcher
 from .routes_webhooks import router as webhooks_router
@@ -40,6 +41,7 @@ app.include_router(orders_router)
 app.include_router(orgs_router)
 app.include_router(refunds_router)
 app.include_router(teams_router)
+app.include_router(transfers_router)
 app.include_router(waitlist_router)
 app.include_router(webhooks_router)
 

@@ -32,6 +32,24 @@
 - PUT cover allowed in any event state; public GET requires published + existing cover.
 - Checked-in tickets block refunds (`409 ticket_checked_in`, covered from M5 side).
 
+## M9 choices
+- Transfer serializes on the ticket row lock (`SELECT … FOR UPDATE` + holder re-check);
+  the mutating `UPDATE … WHERE status='valid'` is guarded by `rowcount`, with a
+  re-read fallback that maps the lost race to 404/409 exactly like the spec's matrix.
+- Holder check (404) precedes all validation; `to_email` 400 precedes both 409s
+  (`transfer_closed`, `transfer_limit_reached`, state codes).
+- Webhook trigger key `ticket.transferred:{ticket}:{new_count}` — stable per transfer,
+  retries share one `id`; payload is the ticket sans code + `from/to_email`.
+
+## M10 NFR (2026-12-05, 100 events / 10k tickets / 5k ledger, 50-conc, p95)
+- public_list 73ms, public_detail 68ms, order_detail 45ms, org_orders 428ms,
+  attendees 67ms, ledger 403ms, order_create 193ms — all <500ms.
+- Added partial index `idx_events_published (created_at, id) WHERE status='published'`;
+  all other list filters already indexed (unique ticket codes index the check-in lookup).
+- Malformed sweep: array/scalar/null JSON bodies, bad limit/cursor → 4xx, never 500
+  (global `unhandled_handler` nets anything route code misses); webhook secret
+  returned only at creation; `GET /api/me` exposes no hash/token.
+
 ## Known untested gaps
 - Token 24h expiry (needs clock control), concurrent double-demote of last owner (lock logic in place, single-thread tested), idempotency-key 24h memory (rows never cleaned, so memory holds; no test advances the clock).
 - bcrypt truncates passwords past 72 bytes (silent entropy loss for very long passwords; accepted — bcrypt is a permitted KDF and length bounds are enforced).

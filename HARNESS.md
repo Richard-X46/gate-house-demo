@@ -16,3 +16,5 @@ tests → `pytest` green → next milestone. Commits per milestone on main.
 
 Gatehouse code lives in `src/`, `db/`, `tests/` — written during the event.
 Spec inputs in `spec/`. Plan in `docs/BUILD_FLOW.md`.
+Live-API suites run through M9 (`test_m9_transfers.py` covers holder matrix,
+cap/closed codes, old-code death, refund-after-transfer, and 3 race pairs ×10).

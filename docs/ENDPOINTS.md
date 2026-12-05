@@ -1,4 +1,4 @@
-# Gatehouse — Endpoints (57 total; ✅ built, ⏳ pending per section: 44 base + 7 teams + 6 addendum B)
+# Gatehouse — Endpoints (57 total, all ✅ built: 44 base + 7 teams + 6 addendum B)
 
 Precedence on multi-errors: `401 > 404 > 403 > 400 > 409`. Cross-tenant is always `404`, never `403`.
 Errors: `{"error": {"code": "...", "message": "..."}}`. Lists: `?limit` (default 50, cap 100) + `?cursor` → `{items, next_cursor}`, oldest-first; bad limit/cursor → `400`.
@@ -85,7 +85,7 @@ Order math (B): per ticket `price_paid` (price − discount: `floor(p·v/100)` p
 
 Promotion: each freed unit/seat → head gets 1-ticket `pending` (or `paid` if free) order, `waitlist.promoted` fires; chain on expire/cancel; public sale only when empty.
 
-## Ticket transfers (Addendum B) ⏳ M9
+## Ticket transfers (Addendum B) ✅ M9
 
 Holder = authenticated user whose email matches `holder_email` (case-insensitive). Non-holder → `404` on both routes (incl. ex-holder after passing on).
 

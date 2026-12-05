@@ -176,5 +176,5 @@ Done when: race suite green with no double-wins.
 - [x] M5 door/CSV/covers (done: 4 tests green, B-aware; verified 2026-12-05 in 59-test full run, uncommitted)
 - [x] M6 webhooks (done: green incl. live delivery/signature/retry test; verified 2026-12-05, uncommitted)
 - [x] M7 teams (done: Addendum A matrix green; verified 2026-12-05, uncommitted)
-- [ ] M9 transfers (Addendum B, needs spec)
-- [ ] M10 NFR + docs + submit
+- [x] M9 transfers (done: 7 tests green incl. 3 race pairs ×10; verified 2026-12-05, uncommitted)
+- [x] M10 NFR + docs + submit (perf p95s all <500ms, malformed sweep 4xx-only, README/HARNESS/DECISIONS/ENDPOINTS updated; 66-test full suite green on clean down -v slate)

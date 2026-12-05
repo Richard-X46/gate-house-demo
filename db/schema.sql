@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS events (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_events_org ON events(org_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_events_published ON events(created_at, id) WHERE status = 'published';
 
 CREATE TABLE IF NOT EXISTS ticket_types (
   id TEXT PRIMARY KEY,
