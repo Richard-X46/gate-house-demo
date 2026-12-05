@@ -37,10 +37,6 @@ erDiagram
         text pw_hash
         timestamptz created_at
     }
-    _migrations {
-        text name PK
-        timestamptz applied_at
-    }
     auth_tokens {
         text token_hash PK
         text user_id FK
@@ -116,7 +112,7 @@ erDiagram
     promo_codes {
         text id PK
         text event_id FK
-        text code UK-per-event
+        text code UK "unique per event"
         text discount_type
         int discount_value
         int max_redemptions
@@ -174,7 +170,7 @@ erDiagram
     }
     tickets {
         text id PK
-        text order_id FK-nullable
+        text order_id FK "nullable"
         text ticket_type_id FK
         text event_id FK
         text org_id FK
@@ -216,7 +212,7 @@ erDiagram
         text url
         jsonb events
         text secret
-        text creator_user_id FK-nullable
+        text creator_user_id FK "nullable, SET NULL"
         bool creator_is_owner
         timestamptz created_at
     }
@@ -234,8 +230,8 @@ erDiagram
     webhook_attempts {
         bigserial id PK
         text webhook_id FK
-        text event_id FK-nullable
-        int status_code-nullable
+        text event_id FK "nullable, SET NULL"
+        int status_code "nullable = transport failure"
         timestamptz created_at
     }
 ```
