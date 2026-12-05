@@ -2,52 +2,51 @@
 
 ```
 uvicorn gatehouse.main:app
-└── lifespan
-    ├── open_pool()            [db.py] → AsyncConnectionPool → _apply_schema() → db/schema.sql
-    ├── asyncio.create_task(webhook_dispatcher(pool))  [webhook_client.py]
-    └── shutdown: cancel dispatcher → close_pool()    [db.py]
-└── body_size_cap middleware   [main.py] → /api/* non-multipart over 1 MB → 413 payload_too_large
-└── GET /api/health → {"status":"ok"}
-└── RequestValidationError → 400 validation_error     [core_errors.validation_handler]
-└── Exception → log path-only + 400 validation_error  [core_errors.unhandled_handler, logging]
-└── 404 on /api/* → 404 not_found                     [main.py]
-└── routes_auth.py ────┐
-└── routes_orgs.py ────┤
-└── routes_events.py ──┤
-└── routes_orders.py ──┤── get_pool() [db.py]
-└── routes_refunds.py ─┤         │
-└── routes_waitlist.py ─┤        ├── auth_user() ── get_user_by_token() ── sha256_hex()   [core_auth.py]
-└── routes_door.py ────┤         │    (opaque 24h tokens; no bcrypt on this path)
-└── routes_webhooks.py ─┤        ├── membership() / org_exists()                          [core_auth.py]
-└── routes_teams.py ───┤         ├── create_token()                                        [core_auth.py]
-└── routes_transfers.py ┘        ├── hash/verify via asyncio.to_thread + _DUMMY_HASH      [routes_auth.py, auth only]
-                                 │    + pg_advisory_xact_lock(email) throttle (429)
-                                 ├── public_user() / public_org() / valid_slug()          [core_auth.py]
-                                 ├── covers_event() / leads_event() / subtree_ids()       [core_teams.py, teams]
-                                 ├── _hidden() / _team_filter() (404-before-403)          [routes_events.py]
-                                 ├── ensure_zone() → parse_wall_to_utc() / parse_utc_nullable() [core_time.py]
-                                 ├── _remaining() / _seat_sets()                          [routes_events.py]
-                                 ├── cancel cascade (void + fee-included refunds + same-tx
-                                 │    event.cancelled enqueue + waitlist clear)            [routes_events.py]
-                                 ├── _order_bundle() (single) / _page_bundles() (batched
-                                 │    IN-queries for my_orders/org_orders) / _tickets_for()
-                                 │    (+code masking for non-holders)                     [routes_orders.py]
-                                 ├── _issue_tickets() / _expire_touch() / _release_promo() [routes_orders.py]
-                                 ├── _canonical() + _replay_or_conflict() (per-user keys) [routes_orders.py scope='order']
-                                 │                                                        [routes_refunds.py scope='refund']
-                                 ├── promote_if_any() / promote_for_order()               [routes_waitlist.py]
-                                 │    ↑ called from cancel, _expire_touch, refund (same-tx enqueue)
-                                 ├── enqueue_event() (same transaction as trigger;       [routes_webhooks.py]
-                                 │    rollback+raise on failure, never except-pass)
-                                 ├── sign() / url_acceptable() (is_global + allowlist) /
-                                 │    _deliver_pinned() (DNS-pinned Host/SNI, no redirects) /
-                                 │    deliver_one() / dispatcher() (SKIP LOCKED, 5 tries) [webhook_client.py]
-                                 ├── sniff_cover() (magic bytes) / excel_safe() (CSV)    [files.py]
-                                 ├── parse_limit() / encode_cursor() / decode_cursor()   [core_pagination.py, lists]
-                                 └── err()                                                [core_errors.py]
-└── config: DATABASE_URL (required, fail-fast) / ORDER_HOLD_SECONDS /
-         WEBHOOK_RETRY_BASE_SECONDS / WEBHOOK_ALLOWED_HOSTS               [core_config.py]
-         (compose builds DATABASE_URL from POSTGRES_PASSWORD, dev fallback)
+├── lifespan
+│   ├── open_pool() [db.py] → AsyncConnectionPool → _apply_schema() → db/schema.sql
+│   ├── asyncio.create_task(webhook_dispatcher(pool)) [webhook_client.py]
+│   └── shutdown: cancel dispatcher → close_pool() [db.py]
+├── body_size_cap middleware [main.py] → /api/* non-multipart over 1 MB → 413
+├── GET /api/health → {"status":"ok"}
+├── RequestValidationError → 400 validation_error [core_errors.validation_handler]
+├── Exception → log path-only + 400 validation_error [core_errors.unhandled_handler]
+├── 404 on /api/* → 404 not_found [main.py]
+├── routes/* (10 routers) — every handler: get_pool() → auth (401) → visibility (404)
+│   → role (403) → input (400) → conflict (409) → single-tx FOR UPDATE → commit.
+│   Error precedence 401 > 404 > 403 > 400 > 409; cross-tenant is always 404.
+│   ├── routes_auth.py — register/login/logout/me
+│   ├── routes_orgs.py — orgs + members (last_owner, team purge on remove)
+│   ├── routes_events.py — events/types/promos/covers + public reads
+│   ├── routes_orders.py — create/pay/cancel/get + my/org lists + my tickets
+│   ├── routes_refunds.py — refunds + ledger
+│   ├── routes_waitlist.py — join/leave/position
+│   ├── routes_door.py — check-in/attendees/import/csv
+│   ├── routes_webhooks.py — CRUD + deliveries (thin; enqueue_event)
+│   ├── routes_teams.py — teams + memberships
+│   └── routes_transfers.py — get ticket + transfer
+├── shared helpers (used across routes)
+│   ├── auth_user() ── get_user_by_token() ── sha256_hex() [core_auth.py]
+│   ├── membership() / org_exists() [core_auth.py]
+│   ├── create_token() (opaque 24h; no bcrypt on this path) [core_auth.py]
+│   ├── hash/verify via to_thread + _DUMMY_HASH, advisory-lock throttle [routes_auth.py]
+│   ├── public_user() / public_org() / valid_slug() [core_auth.py]
+│   ├── covers_event() / leads_event() / subtree_ids() [core_teams.py]
+│   ├── _hidden() / _team_filter() (404-before-403) [routes_events.py]
+│   ├── ensure_zone() → parse_wall_to_utc() / parse_utc_nullable() [core_time.py]
+│   ├── _remaining() / _seat_sets() [routes_events.py]
+│   ├── cancel cascade: void + fee-included refunds + same-tx enqueue [routes_events.py]
+│   ├── _order_bundle() / _page_bundles() / _tickets_for() (+masking) [routes_orders.py]
+│   ├── _issue_tickets() / _expire_touch() / _release_promo() [routes_orders.py]
+│   ├── _canonical() + _replay_or_conflict() (per-user keys) [routes_orders.py, routes_refunds.py]
+│   ├── promote_if_any() / promote_for_order() [routes_waitlist.py]
+│   ├── enqueue_event() — same-tx outbox, rollback+raise on failure [routes_webhooks.py]
+│   ├── sign() / url_acceptable() / _deliver_pinned() / deliver_one() [webhook_client.py]
+│   ├── dispatcher() — SKIP LOCKED, 5 tries, restart-safe [webhook_client.py]
+│   ├── sniff_cover() / excel_safe() [files.py]
+│   ├── parse_limit() / encode_cursor() / decode_cursor() [core_pagination.py]
+│   └── err() [core_errors.py]
+└── config: DATABASE_URL (required) / ORDER_HOLD_SECONDS / WEBHOOK_RETRY_BASE_SECONDS
+    / WEBHOOK_ALLOWED_HOSTS [core_config.py] (compose: POSTGRES_PASSWORD fallback)
 ```
 
 Write path per route: `get_pool()` → `auth_user()` (401) → org membership /
