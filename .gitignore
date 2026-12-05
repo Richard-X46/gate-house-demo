@@ -1,3 +1,6 @@
+# Build session raw exports (never commit)
+session-*.md
+
 # Obsidian
 .obsidian/
 
