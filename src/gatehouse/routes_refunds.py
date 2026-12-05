@@ -149,11 +149,10 @@ async def create_refund(org_id: str, order_id: str, request: Request):
             "INSERT INTO refunds (id, order_id, org_id, ticket_ids, amount_cents) VALUES (%s,%s,%s,%s,%s)",
             (rid, order_id, org_id, json.dumps(sorted(ticket_ids)), amount),
         )
-        if amount > 0:
-            await conn.execute(
-                "INSERT INTO ledger (id, org_id, order_id, type, amount_cents) VALUES (%s,%s,%s,'refund',%s)",
-                (new_id(), org_id, order_id, amount),
-            )
+        await conn.execute(
+            "INSERT INTO ledger (id, org_id, order_id, type, amount_cents) VALUES (%s,%s,%s,'refund',%s)",
+            (new_id(), org_id, order_id, amount),
+        )
         left = await (await conn.execute(
                 "SELECT count(*) FROM tickets WHERE order_id=%s AND status != 'void'", (order_id,)
             )).fetchone()
@@ -196,9 +195,10 @@ async def create_refund(org_id: str, order_id: str, request: Request):
             await _enqueue(conn, org_id, "order.refunded",
                            {"order": resp_body["order"], "refund": resp_body["refund"]},
                            f"order.refunded:{order_id}:{rid}", o[1])
+            await conn.commit()
         except Exception:
-            pass
-        await conn.commit()
+            await conn.rollback()
+            raise
         return JSONResponse(status_code=201, content=resp_body)
 
 

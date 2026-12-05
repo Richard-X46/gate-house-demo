@@ -51,7 +51,7 @@ async def register(request: Request):
         pw_hash = await asyncio.to_thread(hash_password, password)
         await conn.execute(
             "INSERT INTO users (id, email, email_lower, name, pw_hash) VALUES (%s, %s, %s, %s, %s)",
-            (uid, email, email, name, pw_hash),
+            (uid, email, email.lower(), name, pw_hash),
         )
         token, _ = await create_token(conn, uid)
         await conn.commit()

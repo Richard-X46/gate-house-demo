@@ -316,8 +316,6 @@ async def create_order(event_id: str, request: Request):
         if not ev or ev[9] != "published":
             return err(404, "not_found", "Not found")
         key = request.headers.get("idempotency-key")
-        if not _valid_key(key):
-            return err(400, "validation_error", "Idempotency-Key required")
         try:
             body = await request.json()
         except Exception:
@@ -415,6 +413,11 @@ async def create_order(event_id: str, request: Request):
                 if ent["qty"] > r[5]:
                     return err(400, "max_per_order_exceeded", "Over max per order")
             tt_rows[ttid] = r
+
+        # Idempotency-Key format validated after all 404-producing lookups
+        # so error precedence stays 401 > 404 > 403 > 400 > 409.
+        if not _valid_key(key):
+            return err(400, "validation_error", "Idempotency-Key required")
 
         # re-check: a concurrent same-key order may have committed while we waited on locks
         pre2 = await (await conn.execute(
