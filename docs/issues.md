@@ -1,8 +1,11 @@
 # Gatehouse — Known Issues
 
-Scope: issues found in the code built so far (M0–M4 per `docs/BUILD_FLOW.md`),
+Scope: issues found in the code built across M0–M10 (see `docs/BUILD_FLOW.md`),
 checked against `spec/Build spec.md`, `spec/Addendum A - Teams.md`, and
 `spec/Addendum B - Promo codes, transfers, seats and fees.md`.
+
+**Status: all items below are fixed and verified green — kept as an audit trail.
+See the consolidated checklist at the bottom.**
 
 Each entry names the defect, where it lives, why it violates the spec, and what
 the fix is. A consolidated checklist is at the bottom.
@@ -283,7 +286,7 @@ latency. Return the event objects only (or batch the type lookups) for the list.
 
 ---
 
-## Checklist (all cleared — verified by 59-test suite, 2026-12-05)
+## Checklist (all cleared — verified by 73-test suite, 2026-12-05)
 
 - [x] **1** Serialize waitlist promotion per ticket type (`SELECT … FOR UPDATE` on `ticket_types`) and make the head pop conditional (`DELETE … RETURNING`).
 - [x] **2** Move the refund idempotency pre-check before the order-state check so full-refund replays return the original 201.

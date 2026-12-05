@@ -371,7 +371,7 @@ Everything else in the checklist stands. Fix in this order:
 
 ## 9. Final scope-check (spec → code) — verification & remaining gaps
 
-Verified implemented in the current working tree (uncommitted, not in HEAD):
+Verified implemented and committed (hardening commit `1029e93` + follow-ups):
 
 - **E1** org-removal clears team memberships — `routes_orgs.py:286-290` deletes
   `team_memberships` for the org's teams. ✅

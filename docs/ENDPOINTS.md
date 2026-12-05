@@ -19,7 +19,7 @@ Errors: `{"error": {"code": "...", "message": "..."}}`. Lists: `?limit` (default
 | `PATCH /api/orgs/{orgId}/members/{userId}` | Owner | Change role → `200` | Non-member target → `404`; staff → `403`; demote last owner → `409 last_owner` (incl. concurrent) |
 | `DELETE /api/orgs/{orgId}/members/{userId}` | Owner | Remove → `204` | Same as above; remove last owner → `409 last_owner` |
 
-## Teams (Addendum A) ⏳ M7
+## Teams (Addendum A) ✅
 
 Teams nest to 5 levels; permissions flow down only. Teamed staff see only covered events (`404` elsewhere); leads additionally refund/view-ledger/manage-webhooks for led events.
 
@@ -96,7 +96,7 @@ Holder = authenticated user whose email matches `holder_email` (case-insensitive
 
 Races (exactly one winner): transfer+check-in → checked-in + `409` **or** transferred + old-code `404`; transfer+refund → void + `409` **or** transferred-then-refunded; two transfers → one wins, loser `404`. Refund of transferred ticket voids it for the new holder.
 
-## Check-in, attendees, CSV, covers ⏳ M5
+## Check-in, attendees, CSV, covers ✅
 
 | Method & path | Who | Does | Edge cases |
 |---|---|---|---|
@@ -107,7 +107,7 @@ Races (exactly one winner): transfer+check-in → checked-in + `409` **or** tran
 | `PUT .../cover` | Owner, staff | Multipart image → `200 {cover_url}` | Magic bytes PNG/JPEG only else `400 unsupported_media_type`; >5MB → `413`; replaces old |
 | `GET /api/events/{eventId}/cover` | Anyone | Image bytes, correct type | Draft/cancelled → `404` |
 
-## Webhooks ⏳ M6
+## Webhooks ✅
 
 | Method & path | Who | Does | Edge cases |
 |---|---|---|---|
@@ -124,7 +124,7 @@ Events: `order.paid, order.refunded, ticket.checked_in, waitlist.promoted, event
 |---|---|---|---|
 | `GET /api/health` | Anyone | `200 {"status":"ok"}` <60s after up | Persist across `restart`; `down -v` resets |
 
-## New error codes (addenda) — ✅ those under M0–M4+M3B; ⏳ rest
+## New error codes (addenda) — ✅ all built
 
 | Status | Codes |
 |---|---|
