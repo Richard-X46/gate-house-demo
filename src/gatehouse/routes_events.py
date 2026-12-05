@@ -462,13 +462,17 @@ async def cancel_event(org_id: str, event_id: str, request: Request):
         role = await _member_role(conn, org_id, user[0])
         if role is None:
             return err(404, "not_found", "Not found")
-        if role != "owner":
-            return err(403, "forbidden", "Forbidden")
         row = await (
             await conn.execute(f"SELECT {EVENT_COLS} FROM events WHERE id=%s AND org_id=%s FOR UPDATE", (event_id, org_id))
         ).fetchone()
         if not row:
             return err(404, "not_found", "Not found")
+        if await _hidden(conn, org_id, row[11], user[0], role):
+            await conn.rollback()
+            return err(404, "not_found", "Not found")
+        if role != "owner":
+            await conn.rollback()
+            return err(403, "forbidden", "Forbidden")
         if row[9] == "cancelled":
             await conn.rollback()
             return err(409, "event_cancelled", "Event cancelled")
@@ -537,17 +541,18 @@ async def cancel_event(org_id: str, event_id: str, request: Request):
                     (event_id,),
                 )
         await conn.execute("UPDATE events SET status='cancelled' WHERE id=%s", (event_id,))
-        try:
-            from .routes_webhooks import enqueue_event as _enqueue2
+        from .routes_webhooks import enqueue_event as _enqueue2
 
-            row2 = await (
-                await conn.execute(f"SELECT {EVENT_COLS} FROM events WHERE id=%s", (event_id,))
-            ).fetchone()
-            if row2:
+        row2 = await (
+            await conn.execute(f"SELECT {EVENT_COLS} FROM events WHERE id=%s", (event_id,))
+        ).fetchone()
+        if row2:
+            try:
                 await _enqueue2(conn, org_id, "event.cancelled",
                                 {"event": _event_dict(row2)}, f"event.cancelled:{event_id}", event_id)
-        except Exception:
-            pass
+            except Exception:
+                await conn.rollback()
+                raise
         await conn.commit()
         row = await (
             await conn.execute(f"SELECT {EVENT_COLS} FROM events WHERE id = %s", (event_id,))
@@ -788,11 +793,10 @@ async def put_cover(org_id: str, event_id: str, request: Request):
         raw = await up.read()
         if len(raw) > 5_242_880:
             return err(413, "payload_too_large", "File too large")
-        if raw[:8] == b"\x89PNG\r\n\x1a\n":
-            mime = "image/png"
-        elif raw[:3] == b"\xff\xd8\xff":
-            mime = "image/jpeg"
-        else:
+        from .files import sniff_cover as _sniff
+
+        mime = _sniff(raw)
+        if mime is None:
             return err(400, "unsupported_media_type", "PNG or JPEG only")
         await conn.execute(
             "UPDATE events SET cover_data=%s, cover_mime=%s WHERE id=%s", (raw, mime, event_id)

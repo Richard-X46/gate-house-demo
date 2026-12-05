@@ -302,3 +302,54 @@ def test_lead_refund_ledger_webhooks_and_moves():
     t_uid = ctx["t"]["id"]
     assert req("DELETE", f"/api/orgs/{oid}/teams/{ctx['music']}/members/{t_uid}", token=tok)[0] == 204
     assert req("GET", f"/api/orgs/{oid}/events/{e_sports}", token=t_tok)[0] == 200
+
+
+def test_org_remove_clears_teams_no_resurrection():
+    owner, _ = mk_user("O")
+    oid = mk_org(owner)
+    stok, suser = mk_user("S")
+    s, _ = req("POST", f"/api/orgs/{oid}/members",
+               {"email": suser["email"], "role": "staff"}, token=owner)
+    assert s == 201
+    tid = mk_team(owner, oid, "Music")
+    s, _ = req("POST", f"/api/orgs/{oid}/teams/{tid}/members",
+               {"user_id": suser["id"], "role": "lead"}, token=owner)
+    assert s == 201
+    eid = mk_event(owner, oid, team=tid)
+    ttid = mk_type(owner, oid, eid)
+    s, _ = req("POST", f"/api/orgs/{oid}/events/{eid}/publish", token=owner)
+    assert s == 200
+    s, b = req("POST", f"/api/events/{eid}/orders",
+               {"items": [{"ticket_type_id": ttid, "quantity": 1}]},
+               token=owner, key=f"k-{uuid.uuid4().hex}")
+    assert s == 201, b
+    paid_oid = b["order"]["id"]
+    s, b = req("POST", f"/api/orders/{paid_oid}/pay",
+               {"card_number": "4242424242424242"}, token=owner)
+    assert s == 200, b
+    pay_tids = [t["id"] for t in b["tickets"]]
+    # lead can refund the led event (reachable: not 403/404)
+    s, _ = req("POST", f"/api/orgs/{oid}/orders/{paid_oid}/refunds",
+               {"ticket_ids": pay_tids}, token=stok,
+               key=f"k-{uuid.uuid4().hex}")
+    assert s == 201, s
+    assert req("DELETE", f"/api/orgs/{oid}/members/{suser['id']}", token=owner)[0] == 204
+    s, b = req("GET", f"/api/orgs/{oid}/teams/{tid}/members", token=owner)
+    assert s == 200 and all(m["user"]["id"] != suser["id"] for m in b["items"])
+    # re-add: old lead role must not resurrect (refund now 403, not 201)
+    s, _ = req("POST", f"/api/orgs/{oid}/members",
+               {"email": suser["email"], "role": "staff"}, token=owner)
+    assert s == 201
+    s, b = req("GET", f"/api/orgs/{oid}/teams/{tid}/members", token=owner)
+    assert all(m["user"]["id"] != suser["id"] for m in b["items"])
+    s, b = req("POST", f"/api/events/{eid}/orders",
+               {"items": [{"ticket_type_id": ttid, "quantity": 1}]},
+               token=owner, key=f"k-{uuid.uuid4().hex}")
+    assert s == 201, b
+    o2 = b["order"]["id"]
+    s, b = req("POST", f"/api/orders/{o2}/pay",
+               {"card_number": "4242424242424242"}, token=owner)
+    t2 = [t["id"] for t in b["tickets"]]
+    s, b = req("POST", f"/api/orgs/{oid}/orders/{o2}/refunds",
+               {"ticket_ids": t2}, token=stok, key=f"k-{uuid.uuid4().hex}")
+    assert s == 403, (s, b)

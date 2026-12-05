@@ -11,6 +11,8 @@ pool: AsyncConnectionPool | None = None
 async def open_pool() -> AsyncConnectionPool:
     global pool
     if pool is None:
+        if not config.DATABASE_URL:
+            raise RuntimeError("DATABASE_URL is required (set it in the environment)")
         pool = AsyncConnectionPool(config.DATABASE_URL, open=False, max_size=20)
         await pool.open()
         await _apply_schema()

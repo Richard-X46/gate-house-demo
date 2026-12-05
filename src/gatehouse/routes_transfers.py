@@ -57,7 +57,9 @@ async def transfer_ticket(ticket_id: str, request: Request):
         if not isinstance(body, dict) or not isinstance(to_email, str):
             return err(400, "validation_error", "to_email required")
         to_email = to_email.strip()
-        if "@" not in to_email or not to_email:
+        import re as _re
+
+        if not _re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", to_email):
             return err(400, "validation_error", "Invalid to_email")
         if to_email.lower() == (t[5] or "").lower():
             return err(400, "validation_error", "to_email must differ")
@@ -116,16 +118,17 @@ async def transfer_ticket(ticket_id: str, request: Request):
         row = await (
             await conn.execute(f"SELECT {TICKET_SEL} WHERE t.id=%s", (ticket_id,))
         ).fetchone()
-        full = _ticket_dict(row[:16], row[17])
-        try:
-            from .routes_webhooks import enqueue_event as _enqueue
+        full = _ticket_dict(row[:16], row[17], mask_code=True)  # caller is the ex-holder
+        from .routes_webhooks import enqueue_event as _enqueue
 
-            data = {k: v for k, v in full.items() if k != "code"}
-            data["from_email"] = locked[5]
-            data["to_email"] = to_email
+        data = {k: v for k, v in full.items() if k != "code"}
+        data["from_email"] = locked[5]
+        data["to_email"] = to_email
+        try:
             await _enqueue(conn, row[4], "ticket.transferred", data,
                            f"ticket.transferred:{ticket_id}:{row[16]}", row[3])
         except Exception:
-            pass
+            await conn.rollback()
+            raise
         await conn.commit()
         return {"ticket": full}

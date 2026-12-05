@@ -27,8 +27,10 @@ times are UTC `Z`.
 - `spec/` — the frozen spec inputs (`Build spec.md`, Addenda A/B).
 
 Env knobs: `ORDER_HOLD_SECONDS` (default 600), `WEBHOOK_RETRY_BASE_SECONDS` (2),
-`WEBHOOK_ALLOWED_HOSTS` (SSRF allowlist, empty default). Compose `DATABASE_URL`
-uses dev-only credentials — override in production.
+`WEBHOOK_ALLOWED_HOSTS` (SSRF allowlist, empty default).
+Credentials come from the environment: `POSTGRES_PASSWORD` (dev fallback
+`gatehouse` when unset — override it in production, and `DATABASE_URL` follows
+the same password). Plain `docker compose up` works with the dev fallback.
 
 ## Limits (by design)
 

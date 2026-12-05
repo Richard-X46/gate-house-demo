@@ -41,6 +41,24 @@
 - Webhook trigger key `ticket.transferred:{ticket}:{new_count}` — stable per transfer,
   retries share one `id`; payload is the ticket sans code + `from/to_email`.
 
+## Hardening pass (patch_sec, all 12 items)
+- `DATABASE_URL` has no code fallback (`db.open_pool` fails fast); compose builds
+  it from `POSTGRES_PASSWORD` (dev fallback `gatehouse`, override in prod).
+  Plain `up` still works per the submission contract.
+- Unknown-email logins run bcrypt against a real import-time dummy hash (same cost).
+- SSRF: `is_global` check (closes CGNAT/docs gaps); delivery pins DNS — the check
+  and the TCP connect use the same validated IP, Host header keeps the hostname,
+  TLS SNI + cert verification still use the hostname. Never follows redirects.
+- JSON bodies capped at 1 MB (413; multipart uploads keep their own caps).
+- Webhook enqueue is same-transaction everywhere (check-in restructured to one
+  commit); failures roll back + raise instead of silent loss.
+- Login throttle serialized per email via `pg_advisory_xact_lock`.
+- `unhandled_handler` logs path-only via `logging` (never headers/bodies).
+- Transfer response masks `code` (ex-holder); `to_email` uses a real pattern.
+- Order lists batched (`_page_bundles`: 4 queries/page).
+- Split: `webhook_client.py` (sign/SSRF/pinned delivery/dispatcher),
+  `files.py` (magic sniff + excel escaping).
+
 ## M10 NFR (2026-12-05, 100 events / 10k tickets / 5k ledger, 50-conc, p95)
 - public_list 73ms, public_detail 68ms, order_detail 45ms, org_orders 428ms,
   attendees 67ms, ledger 403ms, order_create 193ms — all <500ms.

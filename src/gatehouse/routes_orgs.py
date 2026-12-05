@@ -283,5 +283,10 @@ async def remove_member(org_id: str, user_id: str, request: Request):
         await conn.execute(
             "DELETE FROM memberships WHERE org_id = %s AND user_id = %s", (org_id, user_id)
         )
+        await conn.execute(
+            """DELETE FROM team_memberships WHERE user_id = %s AND team_id IN
+               (SELECT id FROM teams WHERE org_id = %s)""",
+            (user_id, org_id),
+        )
         await conn.commit()
         return Response(status_code=204)

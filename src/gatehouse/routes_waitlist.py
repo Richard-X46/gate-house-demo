@@ -10,6 +10,7 @@ from .core_pagination import decode_cursor, encode_cursor, parse_limit
 from .core_teams import covers_event
 from .db import get_pool
 from .routes_events import _all_labels, _has_table, _remaining, _seat_sets
+from .routes_webhooks import enqueue_event as _enqueue
 
 router = APIRouter()
 
@@ -85,15 +86,14 @@ async def promote_if_any(conn, tt_row, event_id: str, org_id: str, starts_at, bp
             (oid, ttid, price, price, fee, tax),
         )
         try:
-            from .routes_webhooks import enqueue_event as _enqueue
-
             await _enqueue(conn, org_id, "waitlist.promoted",
                            {"order": {"id": oid, "event_id": event_id, "org_id": org_id,
                                       "user_id": head[0], "total_cents": total, "status": status,
                                       "expires_at": expires.isoformat().replace("+00:00", "Z") if expires else None}},
                            f"waitlist.promoted:{oid}", event_id)
         except Exception:
-            pass
+            await conn.rollback()
+            raise
         if status == "paid":
             urow = await (await conn.execute(
                     "SELECT id, email, name, created_at FROM users WHERE id=%s", (head[0],)

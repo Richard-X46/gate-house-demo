@@ -290,3 +290,24 @@ def test_promo_cap_storm_and_seat_clash_storm():
         results = [f.result() for f in futs]
     assert sum(1 for s, _ in results if s == 201) == 1
     assert sum(1 for s, b in results if s == 409 and b["error"]["code"] == "seat_unavailable") == 3
+
+
+def test_promo_double_use_after_refund_stays_blocked():
+    tok = mk_user()
+    oid = mk_org(tok)
+    eid = mk_event(tok, oid)
+    ttid = mk_type(tok, oid, eid, price=1000, qty=10)
+    publish(tok, oid, eid)
+    mk_promo(tok, oid, eid, code="ONCE10")
+    s, b = order(tok, eid, [{"ticket_type_id": ttid, "quantity": 1}], promo="ONCE10")
+    assert s == 201, b
+    oid_ = b["order"]["id"]
+    s, b = req("POST", f"/api/orders/{oid_}/pay", {"card_number": OK}, token=tok)
+    assert s == 200, b
+    tids = [t["id"] for t in b["tickets"]]
+    s, b = req("POST", f"/api/orgs/{oid}/orders/{oid_}/refunds",
+               {"ticket_ids": tids}, token=tok, key=f"r-{uuid.uuid4().hex}")
+    assert s == 201, b
+    # redemption was not released by the refund: same user + code -> 409
+    s, b = order(tok, eid, [{"ticket_type_id": ttid, "quantity": 1}], promo="ONCE10")
+    assert s == 409 and b["error"]["code"] == "promo_code_already_used", (s, b)

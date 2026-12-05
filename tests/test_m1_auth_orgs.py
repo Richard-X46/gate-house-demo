@@ -115,3 +115,31 @@ def test_orgs_and_last_owner():
     me_id = owner["user"]["id"]
     status, body = req("DELETE", f"/api/orgs/{org_id}/members/{me_id}", token=owner_tok)
     assert status == 409 and body["error"]["code"] == "last_owner"
+
+
+def test_concurrent_cross_demote_last_owner():
+    import concurrent.futures
+
+    s, a = register()
+    assert s == 201
+    s, b = register()
+    assert s == 201
+    s, org = req("POST", "/api/orgs", {"name": "N", "slug": f"s-{__import__('uuid').uuid4().hex[:8]}"},
+                 token=a["token"])
+    oid = org["org"]["id"]
+    s, _ = req("POST", f"/api/orgs/{oid}/members",
+               {"email": b["user"]["email"], "role": "owner"}, token=a["token"])
+    assert s == 201
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+        f1 = ex.submit(req, "PATCH", f"/api/orgs/{oid}/members/{b['user']['id']}",
+                       {"role": "staff"}, a["token"])
+        f2 = ex.submit(req, "PATCH", f"/api/orgs/{oid}/members/{a['user']['id']}",
+                       {"role": "staff"}, b["token"])
+        r = sorted([f1.result()[0], f2.result()[0]])
+    assert r == [200, 409], r
+    s, roster = req("GET", f"/api/orgs/{oid}/members", token=a["token"])
+    owners = [m for m in roster["items"] if m["role"] == "owner"] if s == 200 else None
+    if owners is None:  # A was demoted; B's token still sees
+        s, roster = req("GET", f"/api/orgs/{oid}/members", token=b["token"])
+        owners = [m for m in roster["items"] if m["role"] == "owner"]
+    assert len(owners) == 1

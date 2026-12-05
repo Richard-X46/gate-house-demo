@@ -137,6 +137,56 @@ async def _order_bundle(conn, o, viewer_email: str = "", staff: bool = False) ->
     return d
 
 
+async def _page_bundles(conn, orows: list, viewer_email: str = "", staff: bool = False) -> list:
+    """Batched _order_bundle for list views: 4 queries per page, not per order."""
+    if not orows:
+        return []
+    oids = [o[0] for o in orows]
+    items: dict = {}
+    for r in await (await conn.execute(
+            """SELECT order_id, ticket_type_id, quantity, unit_price_cents,
+                      price_paid_cents, fee_cents, tax_cents
+               FROM order_items WHERE order_id = ANY(%s)""", (oids,))).fetchall():
+        d = {"ticket_type_id": r[1], "quantity": r[2], "unit_price_cents": r[3],
+             "price_paid_cents": r[4], "fee_cents": r[5], "tax_cents": r[6]}
+        items.setdefault(r[0], []).append(d)
+    seats: dict = {}
+    for r in await (await conn.execute(
+            "SELECT order_id, ticket_type_id, seat_label FROM order_items_seats WHERE order_id = ANY(%s)",
+            (oids,))).fetchall():
+        seats.setdefault((r[0], r[1]), []).append(r[2])
+    for oid, lst in items.items():
+        for d in lst:
+            if (oid, d["ticket_type_id"]) in seats:
+                d["seats"] = seats[(oid, d["ticket_type_id"])]
+    tickets: dict = {}
+    for r in await (await conn.execute(
+            f"""SELECT {TICKET_COLS}, tt.name FROM tickets t
+                JOIN ticket_types tt ON tt.id = t.ticket_type_id
+                WHERE t.order_id = ANY(%s) ORDER BY t.order_id, t.created_at, t.id""",
+            (oids,))).fetchall():
+        mask = (not staff) and viewer_email and r[5].lower() != viewer_email.lower()
+        tickets.setdefault(r[1], []).append(_ticket_dict(r[:16], r[16], mask_code=bool(mask)))
+    promos = {}
+    for r in await (await conn.execute(
+            "SELECT id, promo_code FROM orders WHERE id = ANY(%s)", (oids,))).fetchall():
+        promos[r[0]] = r[1]
+    out = []
+    for o in orows:
+        lst = items.get(o[0], [])
+        sub = sum(i["unit_price_cents"] * i["quantity"] for i in lst)
+        disc = sum((i["unit_price_cents"] - i["price_paid_cents"]) * i["quantity"] for i in lst)
+        fees = sum(i["fee_cents"] * i["quantity"] for i in lst)
+        tax = sum(i["tax_cents"] * i["quantity"] for i in lst)
+        d = _order_dict(o, promo=promos.get(o[0]), totals={
+            "subtotal_cents": sub, "discount_cents": disc, "fees_cents": fees, "tax_cents": tax,
+        })
+        d["items"] = lst
+        d["tickets"] = tickets.get(o[0], [])
+        out.append(d)
+    return out
+
+
 def _valid_key(key: str | None) -> bool:
     return (
         isinstance(key, str)
@@ -685,7 +735,7 @@ async def my_orders(request: Request):
         q += " ORDER BY created_at ASC, id ASC LIMIT %s"
         args.append(limit + 1)
         rows = await (await conn.execute(q, tuple(args))).fetchall()
-        items = [await _order_bundle(conn, r, user[1], False) for r in rows[:limit]]
+        items = await _page_bundles(conn, [r for r in rows[:limit]], user[1], False)
         nxt = encode_cursor(rows[limit][8].isoformat(), rows[limit][0]) if len(rows) > limit else None
         return {"items": items, "next_cursor": nxt}
 
@@ -752,6 +802,6 @@ async def org_orders(org_id: str, request: Request):
         q += " ORDER BY o.created_at ASC, o.id ASC LIMIT %s"
         args.append(limit + 1)
         rows = await (await conn.execute(q, tuple(args))).fetchall()
-        items = [await _order_bundle(conn, r[:9], user[1], True) for r in rows[:limit]]
+        items = await _page_bundles(conn, [r[:9] for r in rows[:limit]], user[1], True)
         nxt = encode_cursor(rows[limit][8].isoformat(), rows[limit][0]) if len(rows) > limit else None
         return {"items": items, "next_cursor": nxt}

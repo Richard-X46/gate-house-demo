@@ -310,3 +310,42 @@ def test_concurrent_promotion_one_each():
     assert sm["gross_cents"] == 10 * 500
     assert sm["refunded_cents"] == 5 * 500
     assert sm["net_cents"] == 5 * 500
+
+
+def test_expiry_promotes_head():
+    import subprocess
+    import time as _time
+
+    repo = "/Users/richardpears/work/gate-house-demo"
+    try:
+        env = dict(__import__("os").environ, ORDER_HOLD_SECONDS="2")
+        subprocess.run(["docker", "compose", "up", "-d", "api"], cwd=repo,
+                       env=env, check=True, capture_output=True)
+        _time.sleep(8)
+        tok, _ = mk_user()
+        oid = mk_org(tok)
+        eid = mk_event(tok, oid)
+        tt = mk_type(tok, oid, eid, price=100, qty=1)
+        req("POST", f"/api/orgs/{oid}/events/{eid}/publish", token=tok)
+        # holder buys the only unit (pending hold)
+        s, b = req("POST", f"/api/events/{eid}/orders",
+                   {"items": [{"ticket_type_id": tt["id"], "quantity": 1}]},
+                   token=tok, key=f"k-{uuid.uuid4().hex}")
+        assert s == 201, b
+        hold_oid = b["order"]["id"]
+        # waiter joins the sold-out type
+        wtok, _ = mk_user()
+        s, b = req("POST", f"/api/events/{eid}/ticket-types/{tt['id']}/waitlist", token=wtok)
+        assert s == 201 and b["position"] == 1, (s, b)
+        _time.sleep(3)  # hold lapses
+        # touching the order expires it and promotes the head
+        s, b = req("POST", f"/api/orders/{hold_oid}/pay", {"card_number": OK}, token=tok)
+        assert s == 409 and b["error"]["code"] == "invalid_order_state", (s, b)
+        s, b = req("GET", f"/api/events/{eid}/ticket-types/{tt['id']}/waitlist/me", token=wtok)
+        assert s == 404, (s, b)  # promoted off the list
+        s, b = req("GET", "/api/me/orders", token=wtok)
+        mine = [o for o in b["items"] if o["status"] == "pending"]
+        assert len(mine) == 1, b
+    finally:
+        subprocess.run(["docker", "compose", "up", "-d", "api"], cwd=repo, capture_output=True)
+        __import__("time").sleep(8)

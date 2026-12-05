@@ -9,6 +9,7 @@ from .core_teams import covers_event
 from .core_errors import err
 from .core_pagination import decode_cursor, encode_cursor, parse_limit
 from .db import get_pool
+from .files import excel_safe as _excel_safe
 from .routes_events import _event_dict, _has_table, _remaining
 from .routes_orders import TICKET_COLS, _ticket_dict
 
@@ -73,7 +74,6 @@ async def check_in(org_id: str, event_id: str, request: Request):
         await conn.execute(
             "UPDATE tickets SET status='checked_in', checked_in_at=now() WHERE id=%s", (t[0],)
         )
-        await conn.commit()
         t2 = await (
             await conn.execute(
                 f"""SELECT {TICKET_COLS}, tt.name FROM tickets t
@@ -82,15 +82,16 @@ async def check_in(org_id: str, event_id: str, request: Request):
             )
         ).fetchone()
         full = _ticket_dict(t2[:16], t2[16])
-        try:
-            from .routes_webhooks import enqueue_event as _enqueue
+        from .routes_webhooks import enqueue_event as _enqueue
 
-            nosafe = {k: v for k, v in full.items() if k != "code"}
+        nosafe = {k: v for k, v in full.items() if k != "code"}
+        try:
             await _enqueue(conn, org_id, "ticket.checked_in", {"ticket": nosafe},
                            f"ticket.checked_in:{t[0]}", event_id)
             await conn.commit()
         except Exception:
-            pass
+            await conn.rollback()
+            raise
         return {"ticket": full}
 
 
@@ -141,13 +142,6 @@ async def attendees(org_id: str, event_id: str, request: Request):
         items = [_ticket_dict(r[:16], r[16]) for r in rows[:limit]]
         nxt = encode_cursor(rows[limit][11].isoformat(), rows[limit][0]) if len(rows) > limit else None
         return {"items": items, "next_cursor": nxt}
-
-
-def _excel_safe(v) -> str:
-    s = "" if v is None else str(v)
-    if s[:1] in ("=", "+", "-", "@", "\t", "\r"):
-        return "'" + s
-    return s
 
 
 @router.post("/api/orgs/{org_id}/events/{event_id}/attendees/import")

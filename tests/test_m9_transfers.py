@@ -103,12 +103,17 @@ def test_holder_matrix_and_flow():
     # bad bodies -> 400
     assert req("POST", f"/api/tickets/{tid}/transfer", {"to_email": "not-an-email"}, token=tok)[0] == 400
     assert req("POST", f"/api/tickets/{tid}/transfer", {"to_email": tickets[0]["holder_email"]}, token=tok)[0] == 400
-    # transfer
-    s, b = req("POST", f"/api/tickets/{tid}/transfer", {"to_email": "New@Y.zz"}, token=tok)
+    # transfer: former holder must NOT see the new code (spec "Who sees the code")
+    new_holder = f"new-{uuid.uuid4().hex[:6]}@y.zz"
+    s, b = req("POST", f"/api/tickets/{tid}/transfer", {"to_email": new_holder}, token=tok)
     assert s == 200, b
     t = b["ticket"]
-    assert t["id"] == tid and t["holder_email"] == "New@Y.zz"
-    assert t["code"] and t["code"] != old_code
+    assert t["id"] == tid and t["holder_email"] == new_holder
+    assert t["code"] is None
+    # new holder sees their ticket + code; ex-holder gets 404
+    new_tok = login_as(new_holder)
+    s, b = req("GET", f"/api/tickets/{tid}", token=new_tok)
+    assert s == 200 and b["ticket"]["code"] and b["ticket"]["code"] != old_code
     # ex-holder now 404 everywhere; new holder sees it in me/tickets
     assert req("GET", f"/api/tickets/{tid}", token=tok)[0] == 404
     tok3, _ = mk_user()  # unrelated user, also 404
@@ -117,7 +122,7 @@ def test_holder_matrix_and_flow():
     s, b = req("GET", f"/api/orders/{tickets[0]['order_id']}", token=tok)
     assert s == 200
     mine = [x for x in b["tickets"] if x["id"] == tid][0]
-    assert mine["code"] is None and mine["holder_email"] == "New@Y.zz"
+    assert mine["code"] is None and mine["holder_email"] == new_holder
     # old code dead
     assert req("POST", f"/api/orgs/{oid}/events/{eid}/check-in", {"code": old_code}, token=tok)[0] == 404
 
@@ -126,7 +131,8 @@ def test_cap_and_closed():
     tok, oid, eid, ttid = setup()
     _, tickets = buy_pay(tok, eid, ttid)
     tid = tickets[0]["id"]
-    emails = [f"h{i}@y.zz" for i in range(4)]
+    tag = uuid.uuid4().hex[:6]
+    emails = [f"h{i}-{tag}@y.zz" for i in range(4)]
     # chain 3 transfers (each new holder passes on; register each recipient to act)
     cur_tok = tok
     for i in range(3):
@@ -193,8 +199,13 @@ def test_refund_after_transfer():
     tok, oid, eid, ttid = setup(price=1000)
     oid_, tickets = buy_pay(tok, eid, ttid)
     tid = tickets[0]["id"]
-    s, b = req("POST", f"/api/tickets/{tid}/transfer", {"to_email": "new@y.zz"}, token=tok)
+    new_mail = f"new-{uuid.uuid4().hex[:6]}@y.zz"
+    s, b = req("POST", f"/api/tickets/{tid}/transfer", {"to_email": new_mail}, token=tok)
     assert s == 200, b
+    # new holder's code comes from their own GET (transfer response is masked)
+    new_tok = login_as(new_mail)
+    s, b = req("GET", f"/api/tickets/{tid}", token=new_tok)
+    assert s == 200
     new_code = b["ticket"]["code"]
     # buyer refunds transferred ticket -> void for new holder, money back to buyer
     s, b = req("POST", f"/api/orgs/{oid}/orders/{oid_}/refunds",
@@ -212,7 +223,8 @@ def test_transfer_checkin_race():
         _, tickets = buy_pay(tok, eid, ttid)
         t = tickets[0]
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-            f_tr = ex.submit(req, "POST", f"/api/tickets/{t['id']}/transfer", {"to_email": "r@y.zz"}, tok)
+            race_mail = f"r-{uuid.uuid4().hex[:6]}@y.zz"
+            f_tr = ex.submit(req, "POST", f"/api/tickets/{t['id']}/transfer", {"to_email": race_mail}, tok)
             f_ci = ex.submit(req, "POST", f"/api/orgs/{oid}/events/{eid}/check-in", {"code": t["code"]}, tok)
             s_tr, b_tr = f_tr.result()
             s_ci, _ = f_ci.result()
@@ -227,16 +239,20 @@ def test_transfer_refund_race():
         tid = tickets[0]["id"]
         key = f"r-{uuid.uuid4().hex}"
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-            f_tr = ex.submit(req, "POST", f"/api/tickets/{tid}/transfer", {"to_email": "r@y.zz"}, tok)
+            race_mail = f"r-{uuid.uuid4().hex[:6]}@y.zz"
+            f_tr = ex.submit(req, "POST", f"/api/tickets/{tid}/transfer", {"to_email": race_mail}, tok)
             f_rf = ex.submit(req, "POST", f"/api/orgs/{oid}/orders/{oid_}/refunds",
                              {"ticket_ids": [tid]}, tok, key)
             s_tr, b_tr = f_tr.result()
             s_rf, b_rf = f_rf.result()
         assert s_rf == 201, (s_rf, b_rf)
         if s_tr == 200:
-            # transferred then refunded: ticket void
+            # transferred then refunded: ticket void (fetch code as new holder)
+            ntok = login_as(race_mail)
+            s, b = req("GET", f"/api/tickets/{tid}", token=ntok)
+            assert s == 200, (s, b)
             s, b = req("POST", f"/api/orgs/{oid}/events/{eid}/check-in",
-                       {"code": b_tr["ticket"]["code"]}, token=tok)
+                       {"code": b["ticket"]["code"]}, token=tok)
             assert s == 409 and b["error"]["code"] == "ticket_void", (s, b)
         else:
             assert s_tr == 409 and b_tr["error"]["code"] == "ticket_void", (s_tr, b_tr)
@@ -252,3 +268,68 @@ def test_double_transfer_race():
                               {"to_email": f"w{i}@y.zz"}, tok) for i in range(2)]
             res = [f.result()[0] for f in futs]
         assert sorted(res) == [200, 404], res
+
+
+def test_transfer_closed_after_start():
+    tok, oid, eid, ttid = setup()
+    _, tickets = buy_pay(tok, eid, ttid)
+    tid = tickets[0]["id"]
+    # move the event into the past (ends stays after starts)
+    s, b = req("PATCH", f"/api/orgs/{oid}/events/{eid}",
+               {"starts_at_local": "2020-01-01T10:00", "ends_at_local": "2020-01-01T12:00"}, token=tok)
+    assert s == 200, b
+    s, b = req("POST", f"/api/tickets/{tid}/transfer", {"to_email": "z@y.zz"}, token=tok)
+    assert s == 409 and b["error"]["code"] == "transfer_closed", (s, b)
+
+
+def test_transfer_webhook_fires_sans_code():
+    import os
+    import subprocess
+    import tempfile
+    import time as _time
+
+    repo = "/Users/richardpears/work/gate-house-demo"
+    recv = None
+    try:
+        port = 18941
+        tmp = tempfile.mkdtemp()
+        out = os.path.join(tmp, "hits.jsonl")
+        recv = subprocess.Popen(["python3", "tests/wh_receiver.py", str(port), out, "0"],
+                                cwd=repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        open(out, "w").close()  # receiver only creates it on first POST
+        env = dict(os.environ, WEBHOOK_ALLOWED_HOSTS="host.docker.internal",
+                   WEBHOOK_RETRY_BASE_SECONDS="1")
+        subprocess.run(["docker", "compose", "up", "-d", "api"], cwd=repo,
+                       env=env, check=True, capture_output=True)
+        _time.sleep(8)
+        tok, oid, eid, ttid = setup()
+        s, b = req("POST", f"/api/orgs/{oid}/webhooks",
+                   {"url": f"http://host.docker.internal:{port}/hook",
+                    "events": ["ticket.transferred"]}, token=tok)
+        assert s == 201, b
+        _, tickets = buy_pay(tok, eid, ttid)
+        tid = tickets[0]["id"]
+        wh_mail = f"wh-{uuid.uuid4().hex[:6]}@y.zz"
+        s, b = req("POST", f"/api/tickets/{tid}/transfer", {"to_email": wh_mail}, token=tok)
+        assert s == 200, b
+        bodies = []
+        for _ in range(30):
+            with open(out) as f:
+                bodies = [json.loads(line) for line in f if line.strip()]
+            if bodies:
+                break
+            _time.sleep(1)
+        assert bodies, "no webhook delivery"
+        payload = json.loads(bodies[0]["body"])
+        assert payload["type"] == "ticket.transferred"
+        data = payload["data"]
+        assert data["from_email"].lower() == tickets[0]["holder_email"].lower()
+        assert data["to_email"].endswith("@y.zz")
+        assert "code" not in data and data["id"] == tid
+        assert data["seat"] is None or isinstance(data["seat"], str)
+        assert len({json.loads(h["body"])["id"] for h in bodies}) == 1  # stable id
+    finally:
+        if recv is not None:
+            recv.terminate()
+        subprocess.run(["docker", "compose", "up", "-d", "api"], cwd=repo, capture_output=True)
+        _time.sleep(8)

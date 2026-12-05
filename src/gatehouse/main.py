@@ -17,8 +17,8 @@ from .routes_refunds import router as refunds_router
 from .routes_teams import router as teams_router
 from .routes_transfers import router as transfers_router
 from .routes_waitlist import router as waitlist_router
-from .routes_webhooks import dispatcher as webhook_dispatcher
 from .routes_webhooks import router as webhooks_router
+from .webhook_client import dispatcher as webhook_dispatcher
 
 
 @asynccontextmanager
@@ -31,6 +31,32 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+
+JSON_BODY_CAP = 1_048_576  # 1 MB, same precedent as CSV imports
+
+
+@app.middleware("http")
+async def body_size_cap(request: Request, call_next):
+    ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if request.url.path.startswith("/api/") and not ctype.startswith("multipart/"):
+        cl = request.headers.get("content-length")
+        if cl is not None:
+            try:
+                if int(cl) > JSON_BODY_CAP:
+                    return err(413, "payload_too_large", "Body too large")
+            except ValueError:
+                return err(400, "validation_error", "Invalid request")
+        else:
+            # chunked / unknown length: count while reading, abort past the cap
+            seen = 0
+            chunks = []
+            async for chunk in request.stream():
+                seen += len(chunk)
+                if seen > JSON_BODY_CAP:
+                    return err(413, "payload_too_large", "Body too large")
+                chunks.append(chunk)
+            request._body = b"".join(chunks)
+    return await call_next(request)
 
 app.add_exception_handler(RequestValidationError, validation_handler)
 app.add_exception_handler(Exception, unhandled_handler)

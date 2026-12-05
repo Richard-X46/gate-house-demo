@@ -1,62 +1,19 @@
-import hashlib
-import hmac
-import ipaddress
 import json
-import socket
-import time
-import urllib.parse
 from datetime import datetime, timezone
 
-import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
 
-from . import core_config as config
 from .core_auth import auth_user, membership, new_id, org_exists, utc_z
 from .core_errors import err
 from .core_pagination import decode_cursor, encode_cursor, parse_limit
 from .core_teams import leads_event
 from .db import get_pool
+from .webhook_client import sign, url_acceptable
 
 router = APIRouter()
 
 WEBHOOK_TYPES = {"order.paid", "order.refunded", "ticket.checked_in", "waitlist.promoted", "event.cancelled", "ticket.transferred"}
-
-
-def sign(secret: str, ts: int, raw: bytes) -> str:
-    return "sha256=" + hmac.new(secret.encode(), f"{ts}.".encode() + raw, hashlib.sha256).hexdigest()
-
-
-def host_allowed(hostname: str) -> bool:
-    return hostname.lower() in config.WEBHOOK_ALLOWED_HOSTS
-
-
-def url_acceptable(url: str) -> bool:
-    """http(s) only; no private/loopback/link-local targets unless allowlisted."""
-    try:
-        p = urllib.parse.urlparse(url)
-    except Exception:
-        return False
-    if p.scheme not in ("http", "https") or not p.hostname:
-        return False
-    if host_allowed(p.hostname):
-        return True
-    try:
-        infos = socket.getaddrinfo(p.hostname, None)
-    except Exception:
-        return False
-    ips = {info[4][0] for info in infos}
-    if not ips:
-        return False
-    for s in ips:
-        try:
-            ip = ipaddress.ip_address(s)
-        except ValueError:
-            return False
-        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
-                or ip.is_reserved or ip.is_unspecified):
-            return False
-    return True
 
 
 async def enqueue_event(conn, org_id: str, wtype: str, data: dict, trigger: str, event_id: str | None) -> None:
@@ -91,81 +48,6 @@ async def _team_of(conn, event_id: str) -> str | None:
         await conn.execute("SELECT team_id FROM events WHERE id=%s", (event_id,))
     ).fetchone()
     return r[0] if r else None
-
-
-async def deliver_one(pool, wid: str, evt: tuple) -> None:
-    eid, wtype, payload, attempts = evt
-    async with pool.connection() as conn:
-        w = await (
-            await conn.execute("SELECT url, secret FROM webhooks WHERE id=%s", (wid,))
-        ).fetchone()
-        if not w:
-            await conn.execute("UPDATE webhook_events SET done=TRUE WHERE id=%s", (eid,))
-            await conn.commit()
-            return
-        url, secret = w
-        raw = json.dumps(payload).encode()
-        ts = int(time.time())
-        ok, code = False, None
-        if url_acceptable(url):
-            try:
-                async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as cli:
-                    r = await cli.post(
-                        url, content=raw,
-                        headers={"Content-Type": "application/json",
-                                 "X-Gatehouse-Timestamp": str(ts),
-                                 "X-Gatehouse-Signature": sign(secret, ts, raw)},
-                    )
-                    code = r.status_code
-                    ok = 200 <= r.status_code < 300
-            except Exception:
-                code = None
-        await conn.execute(
-            "INSERT INTO webhook_attempts (webhook_id, event_id, status_code) VALUES (%s,%s,%s)",
-            (wid, eid, code),
-        )
-        n = attempts + 1
-        if ok or n >= 5:
-            await conn.execute(
-                "UPDATE webhook_events SET attempts=%s, done=TRUE WHERE id=%s", (n, eid)
-            )
-        else:
-            import datetime as _dt
-
-            wait = config.WEBHOOK_RETRY_BASE_SECONDS * (2 ** (n - 1))
-            nxt = datetime.now(timezone.utc) + _dt.timedelta(seconds=wait)
-            await conn.execute(
-                "UPDATE webhook_events SET attempts=%s, next_retry_at=%s WHERE id=%s", (n, nxt, eid)
-            )
-        await conn.commit()
-
-
-async def dispatcher(pool) -> None:
-    import asyncio as _aio
-
-    while True:
-        try:
-            async with pool.connection() as conn:
-                rows = await (
-                    await conn.execute(
-                        """SELECT id, webhook_id, type, payload, attempts FROM webhook_events
-                           WHERE done=FALSE AND attempts < 5 AND next_retry_at <= now()
-                           ORDER BY created_at ASC LIMIT 20 FOR UPDATE SKIP LOCKED""",
-                    )
-                ).fetchall()
-                ids = [(r[1], (r[0], r[2], r[3], r[4])) for r in rows]
-                await conn.commit()
-            for wid, evt in ids:
-                try:
-                    await deliver_one(pool, wid, evt)
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        try:
-            await _aio.sleep(1)
-        except Exception:
-            return
 
 
 def _pub_wh(r, secret: str | None = None) -> dict:

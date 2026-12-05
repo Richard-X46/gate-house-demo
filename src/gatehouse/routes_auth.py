@@ -17,6 +17,10 @@ from .db import get_pool
 
 router = APIRouter()
 
+# Real bcrypt hash of a throwaway: unknown-email logins cost the same as real
+# ones, closing the account-enumeration timing channel (1.2). Computed once.
+_DUMMY_HASH = hash_password("gatehouse-nonexistent-login")
+
 
 def _user_dict(row) -> dict:
     return public_user(row)
@@ -70,6 +74,8 @@ async def login(request: Request):
 
     pool = await get_pool()
     async with pool.connection() as conn:
+        # per-email serialization: concurrent failures can't overshoot the window
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (email.lower(),))
         # throttle first: even correct password is 429 inside window
         cnt = (await (await conn.execute(
                 "SELECT count(*) FROM login_attempts WHERE email_lower = %s AND attempted_at > now() - interval '60 seconds'",
@@ -82,7 +88,7 @@ async def login(request: Request):
                 "SELECT id, email, name, created_at, pw_hash FROM users WHERE email_lower = %s",
                 (email.lower(),),
             )).fetchone()
-        ok = await asyncio.to_thread(verify_password, password, row[4]) if row else False
+        ok = await asyncio.to_thread(verify_password, password, row[4] if row else _DUMMY_HASH)
         if not row or not ok:
             await conn.execute(
                 "INSERT INTO login_attempts (email_lower) VALUES (%s)", (email.lower(),)
