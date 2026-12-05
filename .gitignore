@@ -1,6 +1,12 @@
 # Obsidian
 .obsidian/
 
+# Harness (local-only for now; un-ignore before submission)
+harness/
+
+# macOS
+.DS_Store
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

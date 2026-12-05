@@ -1,5 +1,7 @@
 from fastapi import APIRouter, Request
 
+import asyncio
+
 from .core_auth import (
     auth_user,
     bearer,
@@ -42,9 +44,10 @@ async def register(request: Request):
         if existing:
             return err(409, "email_taken", "Email already taken")
         uid = new_id()
+        pw_hash = await asyncio.to_thread(hash_password, password)
         await conn.execute(
             "INSERT INTO users (id, email, email_lower, name, pw_hash) VALUES (%s, %s, %s, %s, %s)",
-            (uid, email, email, name, hash_password(password)),
+            (uid, email, email, name, pw_hash),
         )
         token, _ = await create_token(conn, uid)
         await conn.commit()
@@ -79,7 +82,8 @@ async def login(request: Request):
                 "SELECT id, email, name, created_at, pw_hash FROM users WHERE email_lower = %s",
                 (email.lower(),),
             )).fetchone()
-        if not row or not verify_password(password, row[4]):
+        ok = await asyncio.to_thread(verify_password, password, row[4]) if row else False
+        if not row or not ok:
             await conn.execute(
                 "INSERT INTO login_attempts (email_lower) VALUES (%s)", (email.lower(),)
             )

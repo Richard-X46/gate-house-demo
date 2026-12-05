@@ -68,6 +68,24 @@ Concurrency: single tx + `SELECT ... FOR UPDATE` on ticket-types; unique `(user_
 Tests: `test_m3_orders.py` + `test_m3_concurrent.py` — 50 threads x last-unit race → sold count == qty; double-pay → 1 payment; same-key race → 1 order.
 Done when: concurrent suite passes 20 runs zero oversell.
 
+## M3B — Addendum B retrofit (M2/M3)
+**Goal:** bring built M2/M3 onto Addendum B shapes before M5 is built on top. No M4/M5 code yet — this only patches what exists.
+
+M2 deltas:
+- `ticket_types.fee_cents` (0–100M, default 0) on create + PATCH, exposed publicly.
+- `events.tax_rate_bps` (0–2500, default 0) on create + PATCH, exposed publicly.
+- Seated types: `seats[1..5000]` instead of `quantity` (both/neither → `400`); labels 1–10 chars `[A-Za-z0-9-]`, unique per type, matched case-insensitively, returned as created; `seated` flag; `remaining` = free seats; `quantity`/`seats` immutable after create (`PATCH` with them → `400`).
+- Promo-code CRUD: `POST/GET/PATCH .../promo-codes` (code 4–32 `[A-Za-z0-9-]`, uppercased, unique per event else `409 promo_code_taken`; `percent 1–100` | `amount ≥1`; optional `max_redemptions ≥1`/null, `ticket_type_ids` same-event else `400`, `starts_at/ends_at` window with `ends>starts`, `active` default true). Edit: only `max_redemptions/ends_at/active` else `400`; lowering below `redemptions` → `409 max_redemptions_below_used`; no delete (deactivate).
+
+M3 deltas:
+- Pricing frozen per ticket: `price_paid_cents` (price − discount: `floor(p%×v/100)` percent, `min(v,price)` amount, eligible types only), `fee_cents` (never discounted), `tax_cents = round_half_up((paid+fee)×bps/10000)`; order returns `subtotal/discount/fees/tax/total`; free iff `total==0` (price-0-with-fee is NOT free); price/fee/tax changes never touch existing orders; CSV comps stay all-0.
+- `promo_code` in order body (one per order): unknown/inactive/out-of-window/inapplicable → `400 invalid_promo_code` (same message); exhausted → `409 promo_code_exhausted`; second use by same user while first is `pending|paid` → `409 promo_code_already_used`; one redemption per order counted at creation, released on expiry/cancel, never on refund; per-user + cap race-safe; part of idempotency body (diff → `409`); replays add no redemption; waitlist promotions never use codes.
+- Seated lines: `seats[]` instead of `quantity` (mixed/unknown/dup → `400`); clash → all-or-nothing `409 seat_unavailable`; `max_per_order` counts seats; seat order irrelevant to idempotency; tickets carry `seat` (null unseated); one seat never held+sold twice under concurrency.
+- Ticket/order responses: include `seat`, `price_paid_cents`, `fee_cents`, `tax_cents`; buyer order views hide `code` for transferred tickets (forward-compat for transfers milestone).
+
+Tests: extend `test_m2_events.py` (fees/tax/seated/promo CRUD) + new `test_m3b_promo_seats.py` (discount math incl. half-up tax, redemption cap/double-use races, seat-clash races, free-boundary) — rerun full suite, zero M2/M3 regressions.
+Done when: patched suites green and M4/M5 can build B-aware from scratch.
+
 ## M4 — Refunds + Ledger + Waitlist (5 endpoints)
 **Goal:** money invariant holds under concurrency.
 
@@ -131,7 +149,16 @@ Tables: `teams(id, org_id, name, parent_team_id)`, `team_memberships(team_id, us
 Tests: `test_m7_teams.py` — depth/cycle/not-empty codes, cover matrix (teamed vs teamless, up/sideways 404), move rules, first/last-team lead 403s, lead-scoped ledger summary + webhooks, leaving-last-team restores access.
 Done when: permission matrix + scoping + constraints all green.
 
-## M8 — NFR + Submission
+## M9 — Transfers (Addendum B, 2 endpoints)
+**Goal:** holder-owned ticket passing with exactly-one-winner races.
+
+Endpoints: `POST /api/tickets/{id}/transfer` (`to_email` → new holder + new code, `transfer_count+1`) and `GET /api/tickets/{id}` (holder-only; non-holder incl. ex-holder → `404`).
+Rules: `valid`-only (`void` → `409 ticket_void`, checked-in → `409 ticket_checked_in`); published + unstarted else `409 transfer_closed`; valid different `to_email` else `400`; max 3 per ticket (4th → `409 transfer_limit_reached`); old code dies at once (check-in → `404`); new holder in `me/tickets`, old holder out; refunds still go to buyer; fires `ticket.transferred` (ticket sans code + `from/to_email`).
+Races: transfer×check-in, transfer×refund, transfer×transfer — atomic `WHERE` guards so exactly one wins.
+Tests: `test_m9_transfers.py` — holder matrix, 3-transfer cap, old-code death, refund-after-transfer, all three race pairs.
+Done when: race suite green with no double-wins.
+
+## M10 — NFR + Submission
 - Indexes on all list filters; 50-conc p95 <500ms on public list/detail, order detail, org orders, attendees, ledger, order-create (100 events/10k tickets/5k ledger)
 - No secrets in logs/responses, no hardcoded creds, malformed input → 4xx
 - Write `README.md` (arch + test cmds + limits), `HARNESS.md` (agent + `harness/` files), `DECISIONS.md`
@@ -140,12 +167,14 @@ Done when: permission matrix + scoping + constraints all green.
 ---
 
 ## Ticket checklist
-- [x] M0 shell (done, 7 tests green with M1)
-- [x] M1 auth/orgs (done, uncommitted)
-- [ ] M2 events (+ `team_id` nullable for M7)
-- [ ] M3 orders (load-proof)
-- [ ] M4 refunds/ledger/waitlist (lead-scoped in M7)
-- [ ] M5 door/CSV/covers (event-scoped filtering in M7)
+- [x] M0 shell (done, committed)
+- [x] M1 auth/orgs (done, committed)
+- [x] M2 events (done, 5 tests green)
+- [x] M3 orders (done: 6 functional + 3 concurrent + 5 edge, green)
+- [x] M3B Addendum B retrofit (done: 7 promo/seat tests green; 40/40 total)
+- [x] M4 refunds/ledger/waitlist (done: 5 tests green, B math)
+- [ ] M5 door/CSV/covers B-aware (event-scoped filtering in M7)
 - [ ] M6 webhooks (lead-owned in M7)
 - [ ] M7 teams (Addendum A)
-- [ ] M8 NFR + docs + submit
+- [ ] M9 transfers (Addendum B, needs spec)
+- [ ] M10 NFR + docs + submit

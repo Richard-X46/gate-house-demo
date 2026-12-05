@@ -1,0 +1,29 @@
+# Decisions (spec silences + gaps)
+
+## Chosen shapes
+- IDs: `uuid4().hex`. Codes: `secrets.token_hex(24)` (192-bit), unique, retried on collision.
+- `user` = `{id, email, name, created_at}`; `org` = `{id, name, slug, created_at}` (+ `role` on member lists).
+  `event` carries local times + UTC `starts_at/ends_at`, `status`, `cover_url` (null until M5), `team_id` (null until M7 validates it).
+- `sales_start/sales_end` accept offset timestamps; naive assumed UTC. Lenient `fromisoformat` for local times (space separator ok, must be naive).
+- Cancel cascade groups voided paid tickets by order: one `refund` ledger row per order. Comp tickets (`order_id NULL`) skipped for ledger.
+- `expired` orders are terminal and stay listed; sweeper not yet scheduled — expiry enforced lazily on pay/cancel/get (verified live with `ORDER_HOLD_SECONDS=2`: pay → `409 invalid_order_state`, status → `expired`).
+
+## Verified manually (not in suite)
+- Expiry timing (2s-hold live check, then restored to 600).
+- `pw_hash` rows start with `$2b$` (bcrypt, `SELECT` in psql).
+
+## Addendum B choices (M3B)
+- Seat labels matched case-insensitively, stored/returned as created; seat map on unseated types returns empty list (spec silent).
+- Promo `code` uppercased at rest; `ticket_type_ids` empty/omitted = all types.
+- Per-user redemption check precedes cap check (both 409; caller-specific first).
+- Replay requests skip promo validation via pre-check (their own redemption must not trip `already_used`); failures validated before idempotency insert so keys never burn.
+- `refunded_cents` set on every void (cancel path includes fees; refund path in M4).
+- Buyer order views mask `code` where holder != requester; staff/owner views unmasked.
+
+## M4 choices
+- Refund per-ticket failure order: unknown → `404`, void → `409`, checked-in → `409`, foreign-order → `400` (global `400 > 409` precedence governs mixed cases).
+- Ledger `fees_cents` = fees on non-void tickets + fees on refund-voided tickets (refunds keep fees); cancel-voided tickets excluded (cancel refunds fees). `tax_cents` = tax on non-void tickets only (refunds return tax).
+- Promotion reuses normal order pricing (total 0 → `paid`); seated promotions take the first free label; each freed unit promotes at most the head; chain via release hooks in cancel/expiry/refund.
+
+## Known untested gaps
+- Token 24h expiry (needs clock control), concurrent double-demote of last owner (lock logic in place, single-thread tested), idempotency-key 24h memory (rows never cleaned, so memory holds; no test advances the clock).
