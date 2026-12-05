@@ -51,8 +51,6 @@ async def create_refund(org_id: str, order_id: str, request: Request):
         role = await membership(conn, org_id, user[0])
         if role is None:
             return err(404, "not_found", "Not found")
-        if role != "owner":
-            return err(403, "forbidden", "Forbidden")
         key = request.headers.get("idempotency-key")
         if not _valid_key(key):
             return err(400, "validation_error", "Idempotency-Key required")
@@ -66,15 +64,6 @@ async def create_refund(org_id: str, order_id: str, request: Request):
         if len(set(ticket_ids)) != len(ticket_ids):
             return err(400, "validation_error", "Duplicate ticket")
 
-        o = await (await conn.execute(
-                "SELECT id, event_id, org_id, user_id, total_cents, status, expires_at, card_last4, created_at FROM orders WHERE id=%s AND org_id=%s FOR UPDATE",
-                (order_id, org_id),
-            )).fetchone()
-        if not o:
-            return err(404, "not_found", "Not found")
-        if o[5] not in ("paid", "partially_refunded"):
-            return err(409, "invalid_order_state", "Not refundable")
-
         canon = json.dumps({"org": org_id, "order": order_id, "tickets": sorted(ticket_ids)},
                            sort_keys=True, separators=(",", ":"))
         bhash = hashlib.sha256(canon.encode()).hexdigest()
@@ -86,6 +75,37 @@ async def create_refund(org_id: str, order_id: str, request: Request):
             await conn.rollback()
             status, payload = await _replay_or_conflict(conn, user[0], key, bhash)
             return JSONResponse(status_code=status, content=payload)
+
+        o = await (await conn.execute(
+                "SELECT id, event_id, org_id, user_id, total_cents, status, expires_at, card_last4, created_at FROM orders WHERE id=%s AND org_id=%s FOR UPDATE",
+                (order_id, org_id),
+            )).fetchone()
+        if not o:
+            return err(404, "not_found", "Not found")
+        # re-check: a concurrent same-key refund may have committed while we waited on the lock
+        pre2 = await (await conn.execute(
+                "SELECT status_code, body_hash, response FROM idempotency_keys WHERE user_id=%s AND scope='refund' AND key=%s",
+                (user[0], key),
+            )).fetchone()
+        if pre2:
+            await conn.rollback()
+            status, payload = await _replay_or_conflict(conn, user[0], key, bhash)
+            return JSONResponse(status_code=status, content=payload)
+        if role != "owner":
+            from .core_teams import covers_event as _covers, leads_event as _leads
+
+            ev_team = await (
+                await conn.execute("SELECT team_id FROM events WHERE id=%s", (o[1],))
+            ).fetchone()
+            team_id = ev_team[0] if ev_team else None
+            if not await _leads(conn, user[0], org_id, team_id):
+                if not await _covers(conn, user[0], org_id, team_id):
+                    await conn.rollback()
+                    return err(404, "not_found", "Not found")
+                await conn.rollback()
+                return err(403, "forbidden", "Forbidden")
+        if o[5] not in ("paid", "partially_refunded"):
+            return err(409, "invalid_order_state", "Not refundable")
 
         # validate all tickets under lock before touching anything
         trows = []
@@ -107,6 +127,15 @@ async def create_refund(org_id: str, order_id: str, request: Request):
                 await conn.rollback()
                 return err(409, "ticket_checked_in", "Checked in")
             trows.append(t)
+
+        won = await (await conn.execute(
+                "INSERT INTO idempotency_keys (user_id, scope, key, body_hash) VALUES (%s,'refund',%s,%s) ON CONFLICT (user_id, scope, key) DO NOTHING RETURNING key",
+                (user[0], key, bhash),
+            )).fetchone()
+        if not won:
+            await conn.rollback()
+            status, payload = await _replay_or_conflict(conn, user[0], key, bhash)
+            return JSONResponse(status_code=status, content=payload)
 
         amount = 0
         for t in trows:
@@ -142,8 +171,8 @@ async def create_refund(org_id: str, order_id: str, request: Request):
                 )).fetchone()
             await promote_if_any(conn, tt, ev[0], ev[1], ev[7], ev[10])
         await conn.execute(
-            "INSERT INTO idempotency_keys (user_id, scope, key, order_id, status_code, body_hash, response) VALUES (%s,'refund',%s,%s,201,%s,%s)",
-            (user[0], key, order_id, bhash, json.dumps({"pending": True})),
+            "UPDATE idempotency_keys SET order_id=%s, status_code=201 WHERE user_id=%s AND scope='refund' AND key=%s",
+            (order_id, user[0], key),
         )
         o2 = await (await conn.execute(
                 "SELECT id, event_id, org_id, user_id, total_cents, status, expires_at, card_last4, created_at FROM orders WHERE id=%s",
@@ -161,6 +190,14 @@ async def create_refund(org_id: str, order_id: str, request: Request):
             "UPDATE idempotency_keys SET response=%s WHERE user_id=%s AND scope='refund' AND key=%s",
             (json.dumps(resp_body), user[0], key),
         )
+        try:
+            from .routes_webhooks import enqueue_event as _enqueue
+
+            await _enqueue(conn, org_id, "order.refunded",
+                           {"order": resp_body["order"], "refund": resp_body["refund"]},
+                           f"order.refunded:{order_id}:{rid}", o[1])
+        except Exception:
+            pass
         await conn.commit()
         return JSONResponse(status_code=201, content=resp_body)
 
@@ -177,8 +214,18 @@ async def get_ledger(org_id: str, request: Request):
         role = await membership(conn, org_id, user[0])
         if role is None:
             return err(404, "not_found", "Not found")
+        led_teams: set = set()
         if role != "owner":
-            return err(403, "forbidden", "Forbidden")
+            from .core_teams import subtree_ids as _sub, user_teams as _ut
+
+            _all = await _ut(conn, org_id, user[0])
+            if not any(r == "lead" for _t, r in _all):
+                return err(403, "forbidden", "Forbidden")
+            for tid, r in _all:
+                if r == "lead":
+                    led_teams |= await _sub(conn, tid)
+        team_filter = "" if role == "owner" else " AND (e.team_id IS NOT NULL AND e.team_id = ANY(%s))"
+        targs = [] if role == "owner" else [list(led_teams)]
         try:
             limit = parse_limit(
                 int(request.query_params["limit"]) if "limit" in request.query_params else None
@@ -193,8 +240,11 @@ async def get_ledger(org_id: str, request: Request):
             )
         except ValueError:
             return err(400, "validation_error", "Invalid cursor")
-        q = "SELECT id, org_id, order_id, type, amount_cents, created_at FROM ledger WHERE org_id=%s"
-        args: list = [org_id]
+        q = """SELECT l.id, l.org_id, l.order_id, l.type, l.amount_cents, l.created_at
+               FROM ledger l JOIN orders o ON o.id = l.order_id
+               JOIN events e ON e.id = o.event_id
+               WHERE l.org_id=%s""" + team_filter
+        args: list = [org_id] + targs
         if cur_c:
             q += " AND (created_at, id) > (%s, %s)"
             args += [cur_c, cur_i]
@@ -208,23 +258,27 @@ async def get_ledger(org_id: str, request: Request):
         ]
         nxt = encode_cursor(rows[limit][5].isoformat(), rows[limit][0]) if len(rows) > limit else None
         sums = await (await conn.execute(
-                """SELECT coalesce(sum(amount_cents) FILTER (WHERE type='payment'),0),
-                          coalesce(sum(amount_cents) FILTER (WHERE type='refund'),0)
-                   FROM ledger WHERE org_id=%s""",
-                (org_id,),
+                """SELECT coalesce(sum(l.amount_cents) FILTER (WHERE l.type='payment'),0),
+                          coalesce(sum(l.amount_cents) FILTER (WHERE l.type='refund'),0)
+                   FROM ledger l JOIN orders o ON o.id = l.order_id
+                   JOIN events e ON e.id = o.event_id
+                   WHERE l.org_id=%s""" + team_filter,
+                (org_id,) + tuple(targs),
             )).fetchone()
         gross, refunded = sums[0], sums[1]
         fees = (await (await conn.execute(
                 """SELECT coalesce(sum(t.fee_cents),0) FROM tickets t
                    JOIN ticket_types tt ON tt.id = t.ticket_type_id
                    JOIN events e ON e.id = tt.event_id
-                   WHERE e.org_id=%s AND (t.status != 'void'
+                   WHERE e.org_id=%s""" + team_filter + """ AND (t.status != 'void'
                      OR t.refunded_cents = t.price_paid_cents + t.tax_cents)""",
-                (org_id,),
+                (org_id,) + tuple(targs),
             )).fetchone())[0]
         tax = (await (await conn.execute(
-                "SELECT coalesce(sum(tax_cents),0) FROM tickets t WHERE t.org_id=%s AND t.status != 'void'",
-                (org_id,),
+                """SELECT coalesce(sum(t.tax_cents),0) FROM tickets t
+                   JOIN events e ON e.id = t.event_id
+                   WHERE t.org_id=%s""" + team_filter + " AND t.status != 'void'",
+                (org_id,) + tuple(targs),
             )).fetchone())[0]
         return {"items": items, "next_cursor": nxt,
                 "summary": {"gross_cents": gross, "refunded_cents": refunded,

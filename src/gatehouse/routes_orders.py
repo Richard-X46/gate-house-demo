@@ -12,9 +12,11 @@ from . import core_config as config
 from .core_auth import auth_user, membership, new_id, org_exists, utc_z
 from .core_errors import err
 from .core_pagination import decode_cursor, encode_cursor, parse_limit
+from .core_teams import covers_event
 from .db import get_pool
 from .routes_events import _seat_sets
 from .routes_waitlist import promote_for_order
+from .routes_webhooks import enqueue_event
 
 router = APIRouter()
 
@@ -219,10 +221,10 @@ def _new_code() -> str:
 
 
 async def _issue_tickets(conn, order_row, units: list, email: str, name: str):
-    """units: list of (ttid, price_paid, fee, tax, seat_or_None)."""
+    """units: list of (ttid, base, paid, fee, tax, seat_or_None)."""
     oid, eid, org = order_row[0], order_row[1], order_row[2]
     out = []
-    for ttid, paid, fee, tax, seat in units:
+    for ttid, base, paid, fee, tax, seat in units:
         tid = new_id()
         for _try in range(5):
             try:
@@ -232,7 +234,7 @@ async def _issue_tickets(conn, order_row, units: list, email: str, name: str):
                        fee_cents, tax_cents, seat)
                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                     (tid, oid, ttid, eid, org, email, name, _new_code(),
-                     paid, paid, fee, tax, seat),
+                     base, paid, fee, tax, seat),
                 )
                 break
             except pg_errors.UniqueViolation:
@@ -257,7 +259,7 @@ async def create_order(event_id: str, request: Request):
             return err(401, "unauthenticated", "Invalid token")
         ev = await (
             await conn.execute(
-                "SELECT id, org_id, title, description, timezone, starts_at_local, ends_at_local, starts_at, ends_at, status, tax_rate_bps FROM events WHERE id=%s",
+                "SELECT id, org_id, title, description, timezone, starts_at_local, ends_at_local, starts_at, ends_at, status, tax_rate_bps, team_id FROM events WHERE id=%s",
                 (event_id,),
             )
         ).fetchone()
@@ -279,6 +281,9 @@ async def create_order(event_id: str, request: Request):
         promo_upper = promo_in.upper() if isinstance(promo_in, str) and promo_in else None
 
         org_id, starts_at, bps = ev[1], ev[8], ev[10] or 0
+        role = await membership(conn, org_id, user[0])
+        if role == "staff" and not await covers_event(conn, user[0], org_id, ev[11]):
+            return err(404, "not_found", "Not found")
 
         # normalize lines
         lines: dict = {}
@@ -361,6 +366,16 @@ async def create_order(event_id: str, request: Request):
                     return err(400, "max_per_order_exceeded", "Over max per order")
             tt_rows[ttid] = r
 
+        # re-check: a concurrent same-key order may have committed while we waited on locks
+        pre2 = await (await conn.execute(
+                "SELECT status_code, body_hash, response FROM idempotency_keys WHERE user_id=%s AND scope='order' AND key=%s",
+                (user[0], key),
+            )).fetchone()
+        if pre2:
+            await conn.rollback()
+            status, payload = await _replay_or_conflict(conn, user[0], "order", key, bhash)
+            return _stored(status, payload)
+
         # promo resolve (locked row for race-safe cap counting)
         promo = None
         eligible = set(lines)
@@ -431,7 +446,7 @@ async def create_order(event_id: str, request: Request):
                     if low in held or low in sold:
                         return err(409, "seat_unavailable", "Seat unavailable")
                     held.add(low)
-                    units.append((ttid, paid, fee, tax, by_lower[low]))
+                    units.append((ttid, tt_rows[ttid][3], paid, fee, tax, by_lower[low]))
             else:
                 sold = (await (
                     await conn.execute(
@@ -449,7 +464,7 @@ async def create_order(event_id: str, request: Request):
                 ).fetchone())[0]
                 if r[4] - sold - held < ent["qty"]:
                     return err(409, "sold_out", "Not enough tickets")
-                units.extend([(ttid, paid, fee, tax, None)] * ent["qty"])
+                units.extend([(ttid, tt_rows[ttid][3], paid, fee, tax, None)] * ent["qty"])
 
         won = await (
             await conn.execute(
@@ -462,10 +477,10 @@ async def create_order(event_id: str, request: Request):
             status, payload = await _replay_or_conflict(conn, user[0], "order", key, bhash)
             return _stored(status, payload)
 
-        subtotal = sum(u[1] + (tt_rows[u[0]][3] - u[1]) for u in units)
-        discount = sum((tt_rows[u[0]][3] - u[1]) for u in units)
-        fees = sum(u[2] for u in units)
-        tax = sum(u[3] for u in units)
+        subtotal = sum(u[1] for u in units)
+        discount = sum((u[1] - u[2]) for u in units)
+        fees = sum(u[3] for u in units)
+        tax = sum(u[4] for u in units)
         total = subtotal - discount + fees + tax
         oid = new_id()
         if total == 0:
@@ -479,7 +494,7 @@ async def create_order(event_id: str, request: Request):
             (oid, event_id, org_id, user[0], total, status, expires, promo_upper),
         )
         by_type: dict = {}
-        for (ttid, paid, fee, tx, _seat) in units:
+        for (ttid, base, paid, fee, tx, _seat) in units:
             by_type.setdefault(ttid, []).append((paid, fee, tx))
         for ttid, lst in by_type.items():
             base = tt_rows[ttid][3]
@@ -556,7 +571,7 @@ async def pay_order(order_id: str, request: Request):
         ).fetchone()
         o = await _expire_touch(conn, o)
         if o[5] != "pending":
-            await conn.rollback()
+            await conn.commit()
             return err(409, "invalid_order_state", "Not pending")
         if card == DECLINED_CARD:
             await conn.commit()
@@ -567,20 +582,23 @@ async def pay_order(order_id: str, request: Request):
             ttid = it["ticket_type_id"]
             if "seats" in it:
                 for lb in it["seats"]:
-                    units.append((ttid, it["price_paid_cents"], it["fee_cents"], it["tax_cents"], lb))
+                    units.append((ttid, it["unit_price_cents"], it["price_paid_cents"], it["fee_cents"], it["tax_cents"], lb))
             else:
-                units.extend([(ttid, it["price_paid_cents"], it["fee_cents"], it["tax_cents"], None)] * it["quantity"])
+                units.extend([(ttid, it["unit_price_cents"], it["price_paid_cents"], it["fee_cents"], it["tax_cents"], None)] * it["quantity"])
         tickets = await _issue_tickets(conn, o, units, user[1], user[2])
         await conn.execute(
             "INSERT INTO ledger (id, org_id, order_id, type, amount_cents) VALUES (%s,%s,%s,'payment',%s)",
             (new_id(), o[2], order_id, o[4]),
         )
         await conn.execute("UPDATE orders SET status='paid', card_last4=%s WHERE id=%s", (card[-4:], order_id))
-        await conn.commit()
         o = await (
             await conn.execute(f"SELECT {ORDER_COLS} FROM orders WHERE id=%s", (order_id,))
         ).fetchone()
         bundle = await _order_bundle(conn, o, user[1], False)
+        await enqueue_event(conn, o[2], "order.paid",
+                            {"order": {k: v for k, v in bundle.items() if k != "tickets"}},
+                            f"order.paid:{order_id}", o[1])
+        await conn.commit()
         return {"order": {k: v for k, v in bundle.items() if k != "tickets"}, "tickets": bundle["tickets"]}
 
 
@@ -601,7 +619,7 @@ async def cancel_order(order_id: str, request: Request):
         ).fetchone()
         o = await _expire_touch(conn, o)
         if o[5] != "pending":
-            await conn.rollback()
+            await conn.commit()
             return err(409, "invalid_order_state", "Not pending")
         await conn.execute("UPDATE orders SET status='cancelled' WHERE id=%s", (order_id,))
         await _release_promo(conn, order_id)
@@ -623,6 +641,12 @@ async def get_order(order_id: str, request: Request):
         o, role, e = await _load_order_visible(conn, order_id, user)
         if e:
             return e
+        if role == "staff":
+            t = await (
+                await conn.execute("SELECT team_id FROM events WHERE id=%s", (o[1],))
+            ).fetchone()
+            if t and not await covers_event(conn, user[0], o[2], t[0]):
+                return err(404, "not_found", "Not found")
         o = await _expire_touch(conn, o)
         await conn.commit()
         staff = role is not None
@@ -701,20 +725,33 @@ async def org_orders(org_id: str, request: Request):
             return err(401, "unauthenticated", "Invalid token")
         if not await org_exists(conn, org_id):
             return err(404, "not_found", "Not found")
-        if await membership(conn, org_id, user[0]) is None:
+        my_role = await membership(conn, org_id, user[0])
+        if my_role is None:
             return err(404, "not_found", "Not found")
         p = _page_params(request.query_params)
         if not isinstance(p, tuple):
             return p
         limit, (cur_c, cur_i) = p
-        q = f"SELECT {ORDER_COLS} FROM orders WHERE org_id=%s"
-        args: list = [org_id]
+        team_filter, targs = "", []
+        if my_role == "staff":
+            from .core_teams import subtree_ids as _sub, user_teams as _ut
+
+            covered: set = set()
+            for tid, _r in await _ut(conn, org_id, user[0]):
+                covered |= await _sub(conn, tid)
+            if covered:
+                team_filter = " AND (e.team_id IS NULL OR e.team_id = ANY(%s))"
+                targs.append(list(covered))
+        q = f"""SELECT {', '.join('o.' + c for c in ORDER_COLS.split(', '))}
+                FROM orders o JOIN events e ON e.id = o.event_id
+                WHERE o.org_id=%s{team_filter}"""
+        args: list = [org_id] + targs
         if cur_c:
-            q += " AND (created_at, id) > (%s, %s)"
+            q += " AND (o.created_at, o.id) > (%s, %s)"
             args += [cur_c, cur_i]
-        q += " ORDER BY created_at ASC, id ASC LIMIT %s"
+        q += " ORDER BY o.created_at ASC, o.id ASC LIMIT %s"
         args.append(limit + 1)
         rows = await (await conn.execute(q, tuple(args))).fetchall()
-        items = [await _order_bundle(conn, r, user[1], True) for r in rows[:limit]]
+        items = [await _order_bundle(conn, r[:9], user[1], True) for r in rows[:limit]]
         nxt = encode_cursor(rows[limit][8].isoformat(), rows[limit][0]) if len(rows) > limit else None
         return {"items": items, "next_cursor": nxt}

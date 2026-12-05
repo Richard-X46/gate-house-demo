@@ -173,8 +173,8 @@ Done when: race suite green with no double-wins.
 - [x] M3 orders (done: 6 functional + 3 concurrent + 5 edge, green)
 - [x] M3B Addendum B retrofit (done: 7 promo/seat tests green; 40/40 total)
 - [x] M4 refunds/ledger/waitlist (done: 5 tests green, B math)
-- [ ] M5 door/CSV/covers B-aware (event-scoped filtering in M7)
-- [ ] M6 webhooks (lead-owned in M7)
-- [ ] M7 teams (Addendum A)
+- [x] M5 door/CSV/covers (done: 4 tests green, B-aware; verified 2026-12-05 in 59-test full run, uncommitted)
+- [x] M6 webhooks (done: green incl. live delivery/signature/retry test; verified 2026-12-05, uncommitted)
+- [x] M7 teams (done: Addendum A matrix green; verified 2026-12-05, uncommitted)
 - [ ] M9 transfers (Addendum B, needs spec)
 - [ ] M10 NFR + docs + submit

@@ -211,7 +211,76 @@ def test_waitlist_flow_and_promotion():
     assert req("DELETE", f"/api/events/{eid}/ticket-types/{tt['id']}/waitlist", token=w2)[0] == 404
 
 
-def test_concurrent_buy_refund_ledger():
+def test_full_refund_replay():
+    tok, _ = mk_user()
+    oid = mk_org(tok)
+    eid = mk_event(tok, oid)
+    tt = mk_type(tok, oid, eid, price=100, qty=5)
+    req("POST", f"/api/orgs/{oid}/events/{eid}/publish", token=tok)
+    order_id, tickets = order_paid(tok, eid, tt["id"], qty=2)
+    key = f"r-{uuid.uuid4().hex}"
+    s, b = refund(tok, oid, order_id, [t["id"] for t in tickets], key=key)
+    assert s == 201 and b["order"]["status"] == "refunded"
+    s2, b2 = refund(tok, oid, order_id, [t["id"] for t in tickets], key=key)
+    assert s2 == 201 and b2["refund"]["id"] == b["refund"]["id"]
+
+
+def test_concurrent_same_key_refund():
+    import concurrent.futures
+
+    tok, _ = mk_user()
+    oid = mk_org(tok)
+    eid = mk_event(tok, oid)
+    tt = mk_type(tok, oid, eid, price=100, qty=5)
+    req("POST", f"/api/orgs/{oid}/events/{eid}/publish", token=tok)
+    order_id, tickets = order_paid(tok, eid, tt["id"], qty=2)
+    key = f"r-{uuid.uuid4().hex}"
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+        futs = [ex.submit(refund, tok, oid, order_id, [tickets[0]["id"]], key) for _ in range(5)]
+        results = [f.result() for f in futs]
+    assert sum(1 for s, _ in results if s == 201) == 5
+    ids = {b["refund"]["id"] for s, b in results if s == 201}
+    assert len(ids) == 1
+
+
+def test_concurrent_promotion_one_each():
+    import concurrent.futures
+
+    tok, _ = mk_user()
+    oid = mk_org(tok)
+    eid = mk_event(tok, oid)
+    tt = mk_type(tok, oid, eid, price=100, qty=2)
+    req("POST", f"/api/orgs/{oid}/events/{eid}/publish", token=tok)
+    # two paid 1-ticket orders fill the type
+    holders = []
+    for _ in range(2):
+        s, b = req("POST", f"/api/events/{eid}/orders",
+                   {"items": [{"ticket_type_id": tt["id"], "quantity": 1}]},
+                   token=tok, key=f"k-{uuid.uuid4().hex}")
+        assert s == 201
+        assert req("POST", f"/api/orders/{b['order']['id']}/pay", {"card_number": OK}, token=tok)[0] == 200
+        holders.append((b["order"]["id"], b))
+    users = []
+    for _ in range(3):
+        t, _ = mk_user()
+        s, b = req("POST", f"/api/events/{eid}/ticket-types/{tt['id']}/waitlist", token=t)
+        assert s == 201
+        users.append(t)
+    # refund both orders concurrently -> first two heads promoted exactly once each
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+        futs = []
+        for oid_, _ in holders:
+            s, b = req("GET", f"/api/orders/{oid_}", token=tok)
+            tids = [t["id"] for t in b["tickets"]]
+            futs.append(ex.submit(refund, tok, oid, oid_, tids))
+        assert all(f.result()[0] == 201 for f in futs)
+    got = []
+    for t in users:
+        s, b = req("GET", f"/api/me/orders", token=t)
+        got += [o for o in b["items"] if o["status"] == "pending"]
+    assert len(got) == 2
+    s, b = req("GET", f"/api/events/{eid}/ticket-types/{tt['id']}/waitlist/me", token=users[2])
+    assert s == 200 and b["position"] == 1
     tok, _ = mk_user()
     oid = mk_org(tok)
     eid = mk_event(tok, oid)

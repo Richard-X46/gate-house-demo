@@ -11,7 +11,6 @@ services:
       ORDER_HOLD_SECONDS: ${ORDER_HOLD_SECONDS:-600}
       WEBHOOK_RETRY_BASE_SECONDS: ${WEBHOOK_RETRY_BASE_SECONDS:-2}
       WEBHOOK_ALLOWED_HOSTS: ${WEBHOOK_ALLOWED_HOSTS:-}
-      JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me}
     restart: unless-stopped
 
   db:

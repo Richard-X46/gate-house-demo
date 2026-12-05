@@ -3,6 +3,7 @@ from fastapi import APIRouter, Request
 from .core_auth import auth_user, membership, new_id, org_exists, utc_z
 from .core_errors import err
 from .core_pagination import decode_cursor, encode_cursor, parse_limit
+from .core_teams import covers_event, leads_event, team_in_org
 from .core_time import (
     BadLocalTime,
     BadZone,
@@ -27,6 +28,24 @@ async def _member_role(conn, org_id: str, user_id: str):
     if not await org_exists(conn, org_id):
         return None
     return await membership(conn, org_id, user_id)
+
+
+async def _team_filter(conn, org_id: str, user_id: str, role: str | None) -> tuple[str, list]:
+    """SQL fragment limiting to covered events for teamed staff."""
+    if role != "staff":
+        return "", []
+    from .core_teams import subtree_ids as _sub, user_teams as _ut
+
+    covered: set = set()
+    for tid, _r in await _ut(conn, org_id, user_id):
+        covered |= await _sub(conn, tid)
+    if not covered:
+        return "", []
+    return " AND (team_id IS NULL OR team_id = ANY(%s))", [list(covered)]
+
+
+async def _hidden(conn, org_id: str, team_id: str | None, user_id: str, role: str | None) -> bool:
+    return role == "staff" and not await covers_event(conn, user_id, org_id, team_id)
 
 
 async def _seat_sets(conn, tt_id: str) -> tuple[set, set]:
@@ -221,6 +240,11 @@ async def create_event(org_id: str, request: Request):
             return err(400, "validation_error", "Title/description required")
         if team_id is not None and not isinstance(team_id, str):
             return err(400, "validation_error", "Invalid team_id")
+        if team_id is not None:
+            if not await team_in_org(conn, org_id, team_id):
+                return err(404, "not_found", "Not found")
+            if role == "staff" and not await covers_event(conn, user[0], org_id, team_id):
+                return err(403, "forbidden", "Forbidden")
         tax = body.get("tax_rate_bps", 0)
         if not _is_int(tax) or not (0 <= tax <= 2500):
             return err(400, "validation_error", "Invalid tax_rate_bps")
@@ -260,6 +284,7 @@ async def list_org_events(org_id: str, request: Request):
             return err(401, "unauthenticated", "Invalid token")
         if await _member_role(conn, org_id, user[0]) is None:
             return err(404, "not_found", "Not found")
+        role = await _member_role(conn, org_id, user[0])
         try:
             limit = parse_limit(
                 int(request.query_params["limit"]) if "limit" in request.query_params else None
@@ -274,8 +299,9 @@ async def list_org_events(org_id: str, request: Request):
             )
         except ValueError:
             return err(400, "validation_error", "Invalid cursor")
-        q = f"SELECT {EVENT_COLS} FROM events WHERE org_id = %s"
-        args: list = [org_id]
+        tf, ta = await _team_filter(conn, org_id, user[0], role)
+        q = f"SELECT {EVENT_COLS} FROM events WHERE org_id = %s{tf}"
+        args: list = [org_id] + ta
         if cur_c:
             q += " AND (created_at, id) > (%s, %s)"
             args += [cur_c, cur_i]
@@ -294,10 +320,13 @@ async def get_org_event(org_id: str, event_id: str, request: Request):
         user = await auth_user(conn, request.headers.get("authorization"))
         if not user:
             return err(401, "unauthenticated", "Invalid token")
-        if await _member_role(conn, org_id, user[0]) is None:
+        role = await _member_role(conn, org_id, user[0])
+        if role is None:
             return err(404, "not_found", "Not found")
         row = await _get_event(conn, org_id, event_id)
         if not row:
+            return err(404, "not_found", "Not found")
+        if await _hidden(conn, org_id, row[11], user[0], role):
             return err(404, "not_found", "Not found")
         return {"event": _event_dict(row), "ticket_types": await _types_for(conn, event_id)}
 
@@ -309,10 +338,13 @@ async def patch_event(org_id: str, event_id: str, request: Request):
         user = await auth_user(conn, request.headers.get("authorization"))
         if not user:
             return err(401, "unauthenticated", "Invalid token")
-        if await _member_role(conn, org_id, user[0]) is None:
+        role = await _member_role(conn, org_id, user[0])
+        if role is None:
             return err(404, "not_found", "Not found")
         row = await _get_event(conn, org_id, event_id)
         if not row:
+            return err(404, "not_found", "Not found")
+        if await _hidden(conn, org_id, row[11], user[0], role):
             return err(404, "not_found", "Not found")
         try:
             body = await request.json()
@@ -337,6 +369,16 @@ async def patch_event(org_id: str, event_id: str, request: Request):
         if "team_id" in body:
             if body["team_id"] is not None and not isinstance(body["team_id"], str):
                 return err(400, "validation_error", "Invalid team_id")
+            if body["team_id"] != row[11]:
+                if body["team_id"] is not None and not await team_in_org(conn, org_id, body["team_id"]):
+                    return err(404, "not_found", "Not found")
+                if role != "owner":
+                    if body["team_id"] is None:
+                        return err(403, "forbidden", "Forbidden")
+                    if not await leads_event(conn, user[0], org_id, row[11]):
+                        return err(403, "forbidden", "Forbidden")
+                    if not await leads_event(conn, user[0], org_id, body["team_id"]):
+                        return err(403, "forbidden", "Forbidden")
             team_id = body["team_id"]
         tax = row[13] or 0
         if "tax_rate_bps" in body:
@@ -385,6 +427,9 @@ async def publish_event(org_id: str, event_id: str, request: Request):
             return err(404, "not_found", "Not found")
         row = await _get_event(conn, org_id, event_id)
         if not row:
+            return err(404, "not_found", "Not found")
+        role = await _member_role(conn, org_id, user[0])
+        if await _hidden(conn, org_id, row[11], user[0], role):
             return err(404, "not_found", "Not found")
         if row[9] == "cancelled":
             return err(409, "event_cancelled", "Event cancelled")
@@ -446,6 +491,8 @@ async def cancel_event(org_id: str, event_id: str, request: Request):
                         continue  # comp/import tickets: no order, no ledger
                     by_order.setdefault(oid, 0)
                     by_order[oid] += back or 0
+                from .routes_webhooks import enqueue_event as _enqueue
+
                 for oid, amount in by_order.items():
                     if amount > 0 and await _has_table(conn, "ledger"):
                         await conn.execute(
@@ -458,6 +505,22 @@ async def cancel_event(org_id: str, event_id: str, request: Request):
                     )
                     if await _has_table(conn, "promo_redemptions"):
                         await conn.execute("DELETE FROM promo_redemptions WHERE order_id=%s", (oid,))
+                    o = await (
+                        await conn.execute(
+                            "SELECT id, event_id, org_id, user_id, total_cents, status, expires_at, card_last4, created_at FROM orders WHERE id=%s",
+                            (oid,),
+                        )
+                    ).fetchone()
+                    if o:
+                        from .core_auth import utc_z as _uz
+
+                        await _enqueue(conn, org_id, "order.refunded",
+                                       {"order": {"id": o[0], "event_id": o[1], "org_id": o[2],
+                                                  "user_id": o[3], "total_cents": o[4], "status": o[5],
+                                                  "expires_at": _uz(o[6]) if o[6] else None,
+                                                  "card_last4": o[7],
+                                                  "created_at": _uz(o[8])}},
+                                       f"order.refunded:{oid}:cancel", event_id)
                 pend = await (
                     await conn.execute(
                         "UPDATE orders SET status='cancelled' WHERE event_id=%s AND status='pending' RETURNING id",
@@ -474,6 +537,17 @@ async def cancel_event(org_id: str, event_id: str, request: Request):
                     (event_id,),
                 )
         await conn.execute("UPDATE events SET status='cancelled' WHERE id=%s", (event_id,))
+        try:
+            from .routes_webhooks import enqueue_event as _enqueue2
+
+            row2 = await (
+                await conn.execute(f"SELECT {EVENT_COLS} FROM events WHERE id=%s", (event_id,))
+            ).fetchone()
+            if row2:
+                await _enqueue2(conn, org_id, "event.cancelled",
+                                {"event": _event_dict(row2)}, f"event.cancelled:{event_id}", event_id)
+        except Exception:
+            pass
         await conn.commit()
         row = await (
             await conn.execute(f"SELECT {EVENT_COLS} FROM events WHERE id = %s", (event_id,))
@@ -522,10 +596,13 @@ async def create_tt(org_id: str, event_id: str, request: Request):
         user = await auth_user(conn, request.headers.get("authorization"))
         if not user:
             return err(401, "unauthenticated", "Invalid token")
-        if await _member_role(conn, org_id, user[0]) is None:
+        role = await _member_role(conn, org_id, user[0])
+        if role is None:
             return err(404, "not_found", "Not found")
         row = await _get_event(conn, org_id, event_id)
         if not row:
+            return err(404, "not_found", "Not found")
+        if await _hidden(conn, org_id, row[11], user[0], role):
             return err(404, "not_found", "Not found")
         try:
             body = await request.json()
@@ -586,7 +663,8 @@ async def patch_tt(org_id: str, event_id: str, tt_id: str, request: Request):
         user = await auth_user(conn, request.headers.get("authorization"))
         if not user:
             return err(401, "unauthenticated", "Invalid token")
-        if await _member_role(conn, org_id, user[0]) is None:
+        role = await _member_role(conn, org_id, user[0])
+        if role is None:
             return err(404, "not_found", "Not found")
         row = await _get_event(conn, org_id, event_id)
         if not row:
@@ -597,6 +675,8 @@ async def patch_tt(org_id: str, event_id: str, tt_id: str, request: Request):
             )
         ).fetchone()
         if not trow:
+            return err(404, "not_found", "Not found")
+        if await _hidden(conn, org_id, row[11], user[0], role):
             return err(404, "not_found", "Not found")
         try:
             body = await request.json()
@@ -680,6 +760,64 @@ async def seat_map(event_id: str, tt_id: str, request: Request):
         return {"items": page, "next_cursor": nxt}
 
 
+# ---------- covers ----------
+
+
+@router.put("/api/orgs/{org_id}/events/{event_id}/cover")
+async def put_cover(org_id: str, event_id: str, request: Request):
+    pool = await get_pool()
+    async with pool.connection() as conn:
+        user = await auth_user(conn, request.headers.get("authorization"))
+        if not user:
+            return err(401, "unauthenticated", "Invalid token")
+        if await _member_role(conn, org_id, user[0]) is None:
+            return err(404, "not_found", "Not found")
+        row = await _get_event(conn, org_id, event_id)
+        if not row:
+            return err(404, "not_found", "Not found")
+        role = await _member_role(conn, org_id, user[0])
+        if await _hidden(conn, org_id, row[11], user[0], role):
+            return err(404, "not_found", "Not found")
+        try:
+            form = await request.form()
+        except Exception:
+            return err(400, "validation_error", "Invalid form")
+        up = form.get("file")
+        if up is None:
+            return err(400, "validation_error", "file required")
+        raw = await up.read()
+        if len(raw) > 5_242_880:
+            return err(413, "payload_too_large", "File too large")
+        if raw[:8] == b"\x89PNG\r\n\x1a\n":
+            mime = "image/png"
+        elif raw[:3] == b"\xff\xd8\xff":
+            mime = "image/jpeg"
+        else:
+            return err(400, "unsupported_media_type", "PNG or JPEG only")
+        await conn.execute(
+            "UPDATE events SET cover_data=%s, cover_mime=%s WHERE id=%s", (raw, mime, event_id)
+        )
+        await conn.commit()
+        return {"cover_url": f"/api/events/{event_id}/cover"}
+
+
+@router.get("/api/events/{event_id}/cover")
+async def get_cover(event_id: str):
+    from fastapi.responses import Response as _Response
+
+    pool = await get_pool()
+    async with pool.connection() as conn:
+        row = await (
+            await conn.execute(
+                "SELECT cover_data, cover_mime FROM events WHERE id=%s AND status='published'",
+                (event_id,),
+            )
+        ).fetchone()
+        if not row or not row[0]:
+            return err(404, "not_found", "Not found")
+        return _Response(content=bytes(row[0]), media_type=row[1])
+
+
 # ---------- promo codes ----------
 
 
@@ -723,6 +861,9 @@ async def create_promo(org_id: str, event_id: str, request: Request):
             return err(404, "not_found", "Not found")
         row = await _get_event(conn, org_id, event_id)
         if not row:
+            return err(404, "not_found", "Not found")
+        role = await _member_role(conn, org_id, user[0])
+        if await _hidden(conn, org_id, row[11], user[0], role):
             return err(404, "not_found", "Not found")
         if row[9] == "cancelled":
             return err(409, "event_cancelled", "Event cancelled")
@@ -796,7 +937,11 @@ async def list_promos(org_id: str, event_id: str, request: Request):
             return err(401, "unauthenticated", "Invalid token")
         if await _member_role(conn, org_id, user[0]) is None:
             return err(404, "not_found", "Not found")
-        if not await _get_event(conn, org_id, event_id):
+        evrow = await _get_event(conn, org_id, event_id)
+        if not evrow:
+            return err(404, "not_found", "Not found")
+        role = await _member_role(conn, org_id, user[0])
+        if await _hidden(conn, org_id, evrow[11], user[0], role):
             return err(404, "not_found", "Not found")
         try:
             limit = parse_limit(
@@ -835,6 +980,12 @@ async def patch_promo(org_id: str, event_id: str, promo_id: str, request: Reques
         if not user:
             return err(401, "unauthenticated", "Invalid token")
         if await _member_role(conn, org_id, user[0]) is None:
+            return err(404, "not_found", "Not found")
+        evrow = await _get_event(conn, org_id, event_id)
+        if not evrow:
+            return err(404, "not_found", "Not found")
+        role = await _member_role(conn, org_id, user[0])
+        if await _hidden(conn, org_id, evrow[11], user[0], role):
             return err(404, "not_found", "Not found")
         row = await (
             await conn.execute(
@@ -920,11 +1071,7 @@ async def public_list(request: Request):
         q += " ORDER BY created_at ASC, id ASC LIMIT %s"
         args.append(limit + 1)
         rows = await (await conn.execute(q, tuple(args))).fetchall()
-        out = []
-        for r in rows[:limit]:
-            d = _event_dict(r)
-            d["ticket_types"] = await _types_for(conn, r[0])
-            out.append(d)
+        out = [_event_dict(r) for r in rows[:limit]]
         nxt = encode_cursor(rows[limit][12].isoformat(), rows[limit][0]) if len(rows) > limit else None
         return {"items": out, "next_cursor": nxt}
 

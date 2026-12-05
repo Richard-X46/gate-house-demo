@@ -25,5 +25,13 @@
 - Ledger `fees_cents` = fees on non-void tickets + fees on refund-voided tickets (refunds keep fees); cancel-voided tickets excluded (cancel refunds fees). `tax_cents` = tax on non-void tickets only (refunds return tax).
 - Promotion reuses normal order pricing (total 0 → `paid`); seated promotions take the first free label; each freed unit promotes at most the head; chain via release hooks in cancel/expiry/refund.
 
+## M5 choices
+- Image type from magic bytes only (PNG `89 50 4E 0D 0A 1A 0A`, JPEG `FF D8 FF`); filename/Content-Type ignored.
+- Import header must be exactly `email,name,ticket_type`; non-UTF8 → `400`; empty file (no header) → `400`.
+- CSV export escapes leading `=+-@` (and tab/CR) with `'`; comp tickets cost all-zero with `order_id NULL`.
+- PUT cover allowed in any event state; public GET requires published + existing cover.
+- Checked-in tickets block refunds (`409 ticket_checked_in`, covered from M5 side).
+
 ## Known untested gaps
 - Token 24h expiry (needs clock control), concurrent double-demote of last owner (lock logic in place, single-thread tested), idempotency-key 24h memory (rows never cleaned, so memory holds; no test advances the clock).
+- bcrypt truncates passwords past 72 bytes (silent entropy loss for very long passwords; accepted — bcrypt is a permitted KDF and length bounds are enforced).

@@ -1,5 +1,7 @@
 from contextlib import asynccontextmanager
 
+import asyncio
+
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -7,17 +9,23 @@ from fastapi.responses import JSONResponse
 from .core_errors import err, unhandled_handler, validation_handler
 from .db import close_pool, open_pool
 from .routes_auth import router as auth_router
+from .routes_door import router as door_router
 from .routes_events import router as events_router
 from .routes_orders import router as orders_router
 from .routes_orgs import router as orgs_router
 from .routes_refunds import router as refunds_router
+from .routes_teams import router as teams_router
 from .routes_waitlist import router as waitlist_router
+from .routes_webhooks import dispatcher as webhook_dispatcher
+from .routes_webhooks import router as webhooks_router
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await open_pool()
+    pool = await open_pool()
+    task = asyncio.create_task(webhook_dispatcher(pool))
     yield
+    task.cancel()
     await close_pool()
 
 
@@ -26,11 +34,14 @@ app = FastAPI(lifespan=lifespan)
 app.add_exception_handler(RequestValidationError, validation_handler)
 app.add_exception_handler(Exception, unhandled_handler)
 app.include_router(auth_router)
+app.include_router(door_router)
 app.include_router(events_router)
 app.include_router(orders_router)
 app.include_router(orgs_router)
 app.include_router(refunds_router)
+app.include_router(teams_router)
 app.include_router(waitlist_router)
+app.include_router(webhooks_router)
 
 
 @app.exception_handler(404)
