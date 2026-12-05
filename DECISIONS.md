@@ -69,5 +69,24 @@
   returned only at creation; `GET /api/me` exposes no hash/token.
 
 ## Known untested gaps
-- Token 24h expiry (needs clock control), concurrent double-demote of last owner (lock logic in place, single-thread tested), idempotency-key 24h memory (rows never cleaned, so memory holds; no test advances the clock).
+- Token 24h expiry (needs clock control), idempotency-key 24h memory (rows never cleaned, so memory holds; no test advances the clock).
 - bcrypt truncates passwords past 72 bytes (silent entropy loss for very long passwords; accepted — bcrypt is a permitted KDF and length bounds are enforced).
+
+## Full-spec audit (2026-12-05, Build + Addenda A/B vs code, 3-way read)
+- Covered: all 28 Build error codes, envelope + precedence (key-format 400 moved
+  after 404 lookups), pagination, auth, events, idempotency, payments, expiry,
+  refunds, ledger, waitlist, check-in, attendees, CSV, covers, webhooks, NFR caps;
+  all 7 team endpoints, covers/leads, move rules, lead refunds/ledger/webhooks
+  (fire-time lead check), depth/cycle/not-empty; promo CRUD + once-per-user +
+  expiry/cancel release (never refund) + canonical idempotency; fees/tax math +
+  frozen snapshots + public fee/tax fields; seats + seat map + seat-aware
+  waitlist/CSV/transfers; transfer races + masking + 3-cap.
+- Reading of rule A8 vs A9: teamed staff get 404 creating orders / joining
+  waitlists on uncovered events (rule 8 lists "orders" explicitly and covers
+  every route taking an event); rule 9's buyer carve-out applies to existing own
+  orders/tickets (read/pay/cancel have no team gate beyond buyer-ness).
+- Accepted risks: no expiry sweeper (lazy-on-touch; nothing observable without a
+  request); no DB backstop on `order_items_seats` (overlap-safety via sorted
+  `FOR UPDATE` lock order, race-tested); event-cancel releases promo redemptions
+  on already-paid orders (no effect — codes are per-event, cancelled events
+  take no new orders); promoted-order expiry surfaces on next touch.
