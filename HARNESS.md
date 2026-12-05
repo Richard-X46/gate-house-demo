@@ -18,3 +18,12 @@ Gatehouse code lives in `src/`, `db/`, `tests/` — written during the event.
 Spec inputs in `spec/`. Plan in `docs/BUILD_FLOW.md`.
 Live-API suites run through M9 (`test_m9_transfers.py` covers holder matrix,
 cap/closed codes, old-code death, refund-after-transfer, and 3 race pairs ×10).
+
+## Use during this build
+
+The harness above is generic pre-event tooling, included per spec §4. The build
+itself was driven milestone-by-milestone (scope → schema → helpers → routes →
+tests → pytest green) and verified exclusively through the live-API suites
+(`uv run pytest tests/`, per-file log in `docs/test_log.md`, 73 green). The
+`tools/` helpers and `prompts/` recipes were available but not exercised —
+kept as permitted general-purpose tooling, not written for this spec.

@@ -1,0 +1,11 @@
+{
+  "model": "muse-spark-1.3-contributor",
+  "permission": {
+    "shell": "allow",
+    "edit": "allow"
+  },
+  "formatter": {
+    "command": "ruff format",
+    "extensions": [".py"]
+  }
+}

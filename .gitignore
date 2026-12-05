@@ -1,9 +1,6 @@
 # Obsidian
 .obsidian/
 
-# Harness (local-only for now; un-ignore before submission)
-harness/
-
 # macOS
 .DS_Store
 
