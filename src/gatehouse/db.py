@@ -31,7 +31,7 @@ async def _apply_schema() -> None:
     sql = schema.read_text()
     assert pool is not None
     async with pool.connection() as conn:
-        await conn.execute(sql)
+        await conn.execute(sql)  # ty: ignore[no-matching-overload] — stubs want LiteralString; runtime accepts str
         await conn.commit()
 
 
